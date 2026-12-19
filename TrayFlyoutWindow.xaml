@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="ScreenSelector.TrayFlyoutWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Title="ScreenSelector Flyout">
+
+    <Window.SystemBackdrop>
+        <DesktopAcrylicBackdrop />
+    </Window.SystemBackdrop>
+
+    <Border x:Name="OuterBorder"
+            BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}"
+            BorderThickness="1"
+            CornerRadius="8"
+            KeyDown="OuterBorder_KeyDown">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- 顶部标题栏（仿 Win11 投影标题） -->
+            <Border Grid.Row="0"
+                    x:Name="HeaderBorder"
+                    Padding="16,14,16,10"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEBC6;" FontSize="15" />
+                    <TextBlock Text="多屏快切"
+                               FontSize="14.5"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- 上侧显示器列表：5 台以内不显示滚动条并自动撑高窗口，超过 5 台固定高度并仅在此区域滚动 -->
+            <ScrollViewer Grid.Row="1"
+                          x:Name="MonitorsScrollViewer"
+                          VerticalScrollBarVisibility="Disabled"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="MonitorsSection"
+                            Padding="8,8,8,8"
+                            Spacing="4" />
+            </ScrollViewer>
+
+            <!-- 下侧固定快捷模式区：扩展、仅第二屏幕、仅主屏幕 -->
+            <StackPanel Grid.Row="2"
+                        x:Name="ModesContainer"
+                        Padding="8,2,8,8"
+                        Spacing="4">
+                <Rectangle Height="1"
+                           Margin="8,2,8,4"
+                           Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                <StackPanel x:Name="ModesSection" Spacing="4" />
+            </StackPanel>
+
+            <!-- 底部操作栏（仿“更多显示设置”区域，改为显示主界面与退出） -->
+            <Border Grid.Row="3"
+                    x:Name="FooterBorder"
+                    Background="{ThemeResource LayerOnAcrylicFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="8,6,8,6">
+                <Grid ColumnSpacing="4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0"
+                            x:Name="ShowMainWindowBtn"
+                            Background="Transparent"
+                            BorderBrush="Transparent"
+                            BorderThickness="1"
+                            Padding="10,7,10,7"
+                            CornerRadius="6"
+                            PointerEntered="FooterBtn_PointerEntered"
+                            PointerExited="FooterBtn_PointerExited"
+                            PointerPressed="FooterBtn_PointerPressed"
+                            PointerReleased="ShowMainWindowBtn_PointerReleased">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE713;" FontSize="13.5" />
+                            <TextBlock Text="显示主界面" FontSize="13" />
+                        </StackPanel>
+                    </Border>
+
+                    <Rectangle Grid.Column="1"
+                               Width="1"
+                               Height="18"
+                               VerticalAlignment="Center"
+                               Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Border Grid.Column="2"
+                            x:Name="ExitBtn"
+                            Background="Transparent"
+                            BorderBrush="Transparent"
+                            BorderThickness="1"
+                            Padding="12,7,12,7"
+                            CornerRadius="6"
+                            PointerEntered="FooterBtn_PointerEntered"
+                            PointerExited="FooterBtn_PointerExited"
+                            PointerPressed="FooterBtn_PointerPressed"
+                            PointerReleased="ExitBtn_PointerReleased">
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE7E8;" FontSize="13" />
+                            <TextBlock Text="退出" FontSize="13" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

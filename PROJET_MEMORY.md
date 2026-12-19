@@ -1,0 +1,93 @@
+# ScreenSelector - 项目记忆 (PROJET_MEMORY.md)
+
+## 1. 项目概述
+- **项目名称**：ScreenSelector（中文名：**多屏快切**）
+- **远程仓库**：`https://github.com/codeFarm-dev/ScreenSelector.git`
+- **定位**：Windows 11 原生多显示器快速切换与排列工具（类似系统“显示设置”图形界面）。
+- **核心痛点**：解决 Windows `Win+P` 投影菜单只能在“仅主屏 / 复制 / 扩展 / 仅第二屏”间切换，无法快速单独启用任意屏幕（例如只开 3 号屏、只开 1+3 号屏）的问题。
+- **技术栈**：C# + WinUI 3（Windows App SDK 1.6）+ .NET 8（`net8.0-windows10.0.19041.0`），非打包模式（`WindowsPackageType=None`），直接调用 `user32.dll` 的 CCD（Connecting and Configuring Displays）原生 API。
+
+## 2. 环境与约定（遵循 `D:\workspace\readme.txt`）
+- **.NET SDK**：使用 `D:\workspace\env\dotnet\dotnet.exe`（当前版本 `8.0.428`），系统 PATH 中无 SDK，只有 Runtime 8.0.34。
+- **NuGet 缓存**：`NUGET_PACKAGES=D:\workspace\env\nuget\packages`（避免占用 C 盘空间）。
+- **备用代理**：如拉包较慢可使用 `http://Variazioni:Rubbishcar_37@selink.site:61000`。
+- **同步忽略**：`bin/`、`obj/` 等构建产物建议保持不进版本管理/同步。
+
+## 3. 架构与模块
+- `ScreenSelector.csproj`：WinUI 3 .NET 8 非打包项目配置（`x64`）。
+- `app.manifest`：Per-Monitor V2 DPI 感知与 Windows 10/11 兼容性声明。
+- `App.xaml` / `App.xaml.cs`：应用入口与 WinUI 3 资源初始化。
+- `Models/DisplayMonitor.cs`：显示器视图模型/数据模型（唯一标识、序号、友好名称、连接技术、启用状态、主屏标志、像素坐标与分辨率、刷新率、缩放/旋转）。
+- `Services/DisplayConfigNative.cs`：CCD P/Invoke 结构体、枚举与函数声明（`QueryDisplayConfig`, `SetDisplayConfig`, `DisplayConfigGetDeviceInfo`）。
+- `Services/DisplayService.cs`：显示器枚举、拓扑去重与匹配、快照与恢复、布局规范化（主屏归零 `(0,0)`、连通性检测与不相邻自动贴合）、保留刷新率/分辨率与相对位置的配置应用。
+- `Services/DisplayPreferencesService.cs`：将每台显示器的刷新率分数、完整 `TargetMode` 信号参数、分辨率、旋转/缩放及多屏相对坐标持久化保存到 `%LOCALAPPDATA%\ScreenSelector\display_prefs.json`。
+- `Services/DisplayChangeWatcher.cs`：通过 `comctl32.dll` `SetWindowSubclass` 在主窗口监听 `WM_DISPLAYCHANGE`、`WM_DPICHANGED` 与 DPI 相关 `WM_SETTINGCHANGE` 消息，实时感知系统显示设置变更。
+- `Services/StartupService.cs`：通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 管理开机自启动（无需管理员权限，启动参数携带 `--minimized` 静默驻留系统托盘）。
+- `MainWindow.xaml` / `MainWindow.xaml.cs`：Mica 材质主窗口，包含：
+  - 交互式多屏排列画布（按真实分辨率比例缩放、拖拽排序、边缘自动吸附、点击选中）；
+  - 屏幕启用/断开开关列表（禁止关闭最后一块启用屏幕、一键设为主屏）；
+  - 快捷操作（识别、刷新、撤销更改、应用）；
+  - 应用后 15 秒安全回滚倒计时对话框（保留 / 恢复）。
+- `IdentifyWindow.cs`：无边框置顶数字标识浮窗，用于在各启用屏幕上临时显示大号编号。
+- `Services/TrayIconService.cs`：零第三方依赖的 Win32 原生系统托盘图标服务（`Shell_NotifyIconW`），支持左键/双击恢复主窗口、右键弹出 Win11 投影风格飞出面板及 Explorer 重启自动恢复图标。
+- `TrayFlyoutWindow.xaml` / `TrayFlyoutWindow.xaml.cs`：仿 Windows 11 投影（`Win+P`）菜单样式的 Acrylic 材质圆角飞出面板。上侧动态列出所有已连接显示器（点击仅在该屏显示），下侧提供「扩展」「仅第二屏幕」「仅主屏幕」（带左侧蓝色竖条选中指示），底部为「显示主界面」和「退出」，失焦或按 `Esc` 自动收起。
+- `Assets/AppIcon.png` / `Assets/AppIcon.ico`：自绘 Windows 11 Fluent 风格单屏 + 切换开关图标（含 `16`~`256` 多尺寸透明 PNG-in-ICO），用于 EXE 图标、快捷方式与主窗口图标。
+- `Assets/TrayIconLight.ico` / `Assets/TrayIconDark.ico`：单独绘制的 Windows 11 系统托盘单色线条图标（线条显示器 + 线条圆形电源开关，含 `16`~`64` 多尺寸透明帧），随系统任务栏浅色/深色主题自动切换（并在 `ImmersiveColorSet` 主题变更时实时更新）。
+
+## 4. 构建与运行
+- 本地 `NuGet.Config` 已显式指定 `https://api.nuget.org/v3/index.json`（避免系统未配置包源导致 `NU1100`）。
+- 构建命令（PowerShell）：
+  ```powershell
+  $env:DOTNET_ROOT='D:\workspace\env\dotnet'
+  $env:NUGET_PACKAGES='D:\workspace\env\nuget\packages'
+  & 'D:\workspace\env\dotnet\dotnet.exe' restore 'd:\workspace\dev\ScreenSelector\ScreenSelector.csproj' --packages 'D:\workspace\env\nuget\packages'
+  & 'D:\workspace\env\dotnet\dotnet.exe' build 'd:\workspace\dev\ScreenSelector\ScreenSelector.csproj' -c Debug -p:Platform=x64 --no-restore
+  ```
+- 输出路径：`d:\workspace\dev\ScreenSelector\bin\x64\Debug\net8.0-windows10.0.19041.0\win-x64\ScreenSelector.exe`
+- 打包方式：`WindowsPackageType=None` + `WindowsAppSDKSelfContained=true`（非打包模式，无需安装 MSIX 或单独安装 Windows App Runtime）。
+- **Release 独立发布命令**：
+  ```powershell
+  $env:DOTNET_ROOT='D:\workspace\env\dotnet'
+  $env:NUGET_PACKAGES='D:\workspace\env\nuget\packages'
+  & 'D:\workspace\env\dotnet\dotnet.exe' publish 'd:\workspace\dev\ScreenSelector\ScreenSelector.csproj' -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o 'd:\workspace\dev\ScreenSelector\publish\ScreenSelector-win-x64' --no-restore
+  ```
+- 发布产物：
+  - 安装包：`d:\workspace\dev\ScreenSelector\publish\ScreenSelector-Setup-V1.0.0.exe`（约 `42.6 MB`，Inno Setup 6.4.3 `lzma2/max` 压缩，免管理员权限默认安装至 `%LOCALAPPDATA%\Programs\ScreenSelector`）
+  - 目录：`d:\workspace\dev\ScreenSelector\publish\ScreenSelector-win-x64\`（约 `159.4 MB`，已内置 .NET 8 与 Windows App SDK 运行时，零环境依赖）
+  - 压缩包：`d:\workspace\dev\ScreenSelector\publish\ScreenSelector-win-x64.zip`（约 `60.9 MB`）
+- **Inno Setup 安装包打包**：
+  - 工具路径：`D:\workspace\env\InnoSetup\ISCC.exe`（6.4.3）
+  - 脚本路径：`d:\workspace\dev\ScreenSelector\installer\ScreenSelector.iss`
+  - 命令：`& 'D:\workspace\env\InnoSetup\ISCC.exe' 'd:\workspace\dev\ScreenSelector\installer\ScreenSelector.iss'`
+
+## 5. 变更记录
+- **2026-12-19**：初始化项目，确认 `D:\workspace\env\dotnet`（.NET SDK 8.0.428）和 `D:\workspace\env\nuget\packages` 环境；采用 WinUI 3 + .NET 8 + CCD 原生 API 方案搭建项目骨架。
+- **2026-12-19**：完成全部核心模块（`DisplayConfigNative.cs`、`DisplayService.cs`、`DisplayMonitor.cs`、`IdentifyWindow.cs`、`MainWindow.xaml`、`MainWindow.xaml.cs`、`NuGet.Config`），修复 `DisplaySnapshot` 可访问性与 WinAppSDK 1.6 不支持 `PreferredMinimumWidth/Height` 两处编译问题，`dotnet build` 成功（0 警告 0 错误）。
+- **2026-12-19**：修复两项体验与识别问题：
+  1. **自由 2D 拖拽 + 可视化边缘吸附**：将排列画布高度增至 `320` 并在缩放计算时留出四周拖拽余量（解决单排显示器撑满高度导致无法上下拖动的问题）；新增 `20px` 边缘/对齐/中心吸附与主题色虚线参考线，松手时自动防重叠并像素级精确贴合。
+  2. **原生/最大分辨率准确识别**：新增 `DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE`（`type = 3`）读取每台显示器（含已断开状态）的原生分辨率与刷新率，解决如 Lecoo K2718Q 断开或非原生模式下被回退为 `1920 × 1080` 的问题；当前分辨率低于最大分辨率时同步展示 `（最大 W × H）`。
+- **2026-12-19**：实机诊断确认 `DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE` 的枚举值为 `3`（误写为 `9` 导致返回 `ERROR_INVALID_PARAMETER = 87`）。修正后实机返回：`Mi Monitor = 1920×1080 @ 60Hz`，`LECOO K2718Q = 2560×1440 @ 59.95Hz`。
+- **2026-12-19**：新增方向键微调选中显示器位置功能（`RootGrid_PreviewKeyDown`）：普通方向键 `10px`，`Shift+方向键` `1px`，`Ctrl+方向键` `50px`；拦截焦点的方向键导航并跳过自动吸附回弹，避免微调被拉回，弹窗打开时自动禁用。
+- **2026-12-19**：绘制并集成 Windows 11 Fluent 风格图标（`Assets/AppIcon.png` + `Assets/AppIcon.ico`），设置 `ApplicationIcon`、`appWindow.SetIcon` 与托盘图标；新增关闭窗口隐藏到系统托盘功能（`Services/TrayIconService.cs`），右键托盘菜单动态列出所有已连接显示器（点击立即仅在该屏幕显示）、打开主窗口与退出按钮，`dotnet build` 成功（0 警告 0 错误）。
+- **2026-12-19**：修复方向键微调及拖拽松手时 `ToggleSwitch` 闪烁问题：改为局部刷新画布与详情文本（`UpdateMonitorDetailTexts`），不再销毁重建显示器列表控件。
+- **2026-12-19**：简化图标设计为单个圆角显示器 + 右下角 Windows 11 风格开启状态切换开关徽章（`Assets/AppIcon.png`、`Assets/AppIcon.ico`），重新嵌入并编译通过。
+- **2026-12-19**：将托盘右键菜单重绘为仿 Windows 11 投影（`Win+P`）样式的 WinUI 3 Acrylic 圆角飞出面板（`TrayFlyoutWindow.xaml` / `.cs`）：上侧列出所有显示器（点击即仅显示该屏），下侧提供「扩展」「仅第二屏幕」「仅主屏幕」，底部改为「显示主界面」与「退出」，`dotnet build` 成功（0 警告 0 错误）。
+- **2026-12-19**：新增 `DisplayPreferencesService.cs` 持久化每台显示器的刷新率、完整 `TargetMode` 信号参数、分辨率与多屏相对位置；切换屏幕时自动恢复原刷新率（含失败自动降级重试策略）；仅在多屏状态下保存相对位置并据此稳定显示器编号；新增 `EnsureAdjacentLayout` 连通性检查，已相邻的屏幕组合原样保留相对位置，仅在切换到不相邻的屏幕组合时自动贴合为相邻，重新编译通过（0 警告 0 错误）。
+- **2026-12-19**：修复点击选中显示器时 `ToggleSwitch` 闪烁问题：新增 `_monitorCards` 与 `UpdateMonitorSelectionStyles()`，在 `SelectMonitor` 中原地更新卡片边框高亮，不再销毁重建显示器列表。
+- **2026-12-19**：新增系统显示设置实时同步机制：通过 `DisplayChangeWatcher.cs`（`WM_DISPLAYCHANGE` / `WM_DPICHANGED` / `WM_SETTINGCHANGE`）配合 `500ms` 防抖定时器自动刷新配置，并在窗口切回前台且无未保存修改时同步最新状态；同时通过 `GetDpiForMonitor` 读取并展示每台启用显示器的缩放比例（如 `125%`），重新编译通过（0 警告 0 错误）。
+- **2026-12-19**：优化托盘右键飞出面板（`TrayFlyoutWindow`）交互视觉：改用自定义 `Border` 替代默认 `Button` 模板，避免 WinUI 默认 `PointerOver` 状态覆盖选中样式；未选中项悬浮/按下呈现清晰的柔和 Fluent 高亮，选中项始终保留主题蓝描边、左侧蓝色竖条、右侧对勾与蓝底色，悬浮时仅柔和加深底色。底部「显示主界面」「退出」同步优化悬浮与按压反馈。
+- **2026-12-19**：调整托盘飞出面板高度策略：窗口高度按实际显示器数量自适应，仅显示器列表区域设置 `MaxHeight="292"`（最多完整显示 5 台显示器），超过 5 台时仅在显示器列表内滚动；下侧模式区（扩展 / 仅第二屏幕 / 仅主屏幕）与底部操作栏始终固定可见。
+- **2026-12-19**：修复 5 台以内仍可能出现滚动条的问题：改为直接对 `HeaderBorder`、`MonitorsSection`、`ModesContainer`、`FooterBorder` 调用 `Measure` 精确计算窗口高度；`<= 5` 台时强制关闭滚动条并自适应撑高窗口，`> 5` 台时锁定 5 行高度并仅在显示器列表内启用滚动条。
+- **2026-12-19**：修复右键面板分割线上方最后一台显示器悬浮样式被裁切的问题：统一 `MonitorsSection` 底部内边距为 `8`、行间距为 `4`，并增加 `+6px` 逻辑高度余量防止 DPI 取整裁切边框。
+- **2026-12-19**：右键面板模式图标改为微软 `Segoe Fluent Icons` 原生图标组合（仿 Windows 11 系统投影菜单）：标题图标使用 `Project`（`EBC6`），「扩展 / 仅第二屏幕 / 仅主屏幕」使用 `DeviceLaptopNoPic`（`E7F8`）+ `TVMonitor`（`E7F4`）双屏明暗组合，并统一左侧图标列宽为 `42px` 对齐。
+- **2026-12-19**：主窗口默认宽度由 `940` 调整为 `700`（`700 × 800`）。
+- **2026-12-19**：新增开机自启动功能（`Services/StartupService.cs`），主窗口底部增加「开机自启动」开关，写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 并附带 `--minimized` 参数实现开机静默驻留托盘（无需管理员权限），重新编译通过（0 警告 0 错误）。
+- **2026-12-19**：完成 Release 自包含发布（`win-x64`，内置 .NET 8 + Windows App SDK 运行时），输出至 `publish\ScreenSelector-win-x64\`（`159.4 MB`）并打包为 `publish\ScreenSelector-win-x64.zip`（`60.9 MB`）。
+- **2026-12-19**：新增「关于」弹窗（主界面右上角「关于」图标按钮，含悬停提示），展示使用方法说明、版本号 `V1.0.0` 与作者 `代码农场`，同步写入 `ScreenSelector.csproj` 版本/作者元数据并重新发布 `ScreenSelector-win-x64` 与 `.zip`。
+- **2026-12-19**：安装 Inno Setup 6.4.3 至 `D:\workspace\env\InnoSetup\`，编写 `installer\ScreenSelector.iss`，生成单文件安装包 `publish\ScreenSelector-Setup-V1.0.0.exe`（`42.6 MB`），支持免管理员安装、桌面快捷方式、开机自启动选项、覆盖安装/卸载前自动结束进程及清理自启动注册表项。
+- **2026-12-19**：单独重绘系统托盘图标为 Windows 11 系统托盘同款单色线条风格（线条显示器 + 圆形电源开关，透明切口隔离），生成深色任务栏白色版 `TrayIconLight.ico` 与浅色任务栏深色版 `TrayIconDark.ico`，支持随 `SystemUsesLightTheme` 和 `WM_SETTINGCHANGE(ImmersiveColorSet)` 实时切换；重新发布并更新 `ScreenSelector-win-x64.zip` 与 `ScreenSelector-Setup-V1.0.0.exe`。
+- **2026-12-19**：系统托盘图标调整为 `4:3` 比例平滑抗锯齿线条版本（保留纯 `#000000` / `#FFFFFF` 与 `GetSystemMetricsForDpi` 精准加载），并重新发布更新 `ScreenSelector-win-x64.zip` 与 `ScreenSelector-Setup-V1.0.0.exe`。
+- **2026-12-19**：程序主图标 `Assets/AppIcon.png` / `Assets/AppIcon.ico` 同步重绘为 `4:3` 比例单屏 + 开启开关风格，与系统托盘图标视觉统一，重新发布更新全部产物。
+- **2026-12-19**：确定中文名称为 **「多屏快切」**，统一更新窗口标题、托盘提示、右键面板标题、关于弹窗、`ScreenSelector.csproj` 的 `Product` 与 Inno Setup `AppVerName`，并重新发布全部产物。
+- **2026-12-19**：为 Inno Setup 6.4.3 下载官方 `is-6_4_3` `ChineseSimplified.isl`，将 `installer\ScreenSelector.iss` 安装向导、附加选项、快捷方式与完成启动项全部中文化，重新生成 `publish\ScreenSelector-Setup-V1.0.0.exe`（`42.6 MB`）。
+- **2026-12-19**：创建 `.gitignore` 与 `README.md`，初始化 Git 仓库并推送至 `https://github.com/codeFarm-dev/ScreenSelector.git`。
