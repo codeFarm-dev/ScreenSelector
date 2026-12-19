@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>版本：</strong>V1.0.0 &nbsp;|&nbsp; <strong>作者：</strong>代码农场 &nbsp;|&nbsp; <strong>系统：</strong>Windows 10 / 11 (x64)
+  <strong>版本：</strong>V1.2.0 &nbsp;|&nbsp; <strong>作者：</strong>代码农场 &nbsp;|&nbsp; <strong>系统：</strong>Windows 10 / 11 (x64)
 </p>
 
 ---
@@ -36,7 +36,8 @@
 - **仿 Win11 投影样式托盘菜单**：
   - 关闭窗口自动隐藏至系统托盘，采用随系统浅色/深色任务栏实时切换的单色线条图标。
   - 右键弹出 Acrylic 圆角飞出面板：上侧动态列出所有显示器（超过 5 台自动在列表内滚动），下侧提供「扩展 / 仅第二屏幕 / 仅主屏幕」（微软 `Segoe Fluent Icons` 双屏图标），底部提供「显示主界面 / 退出」。
-- **开机自启动**：支持通过当前用户注册表 `HKCU\...\Run` 设置开机静默驻留系统托盘（无需管理员权限）。
+- **全局 `Win + O`（可自定义 `O / Y / J / B`）多屏快捷切换器**：在任意屏幕按住 `Win` 并按触发键，在所有启用屏幕右下角同时弹出菜单；按住 `Win` 连按触发键循环选择，松开 `Win` 自动执行，`Esc` 取消。
+- **单实例 & 静默驻留**：全局单实例限制避免重复启动；启动时默认隐藏主界面驻留系统托盘，点击托盘左键/右键均弹出菜单，仅选择「显示主界面」打开窗口；支持记住上次窗口位置与大小（无记录时主屏居中显示）。
 
 ---
 
@@ -94,13 +95,13 @@ dotnet publish ScreenSelector.csproj -c Release -p:Platform=x64 -r win-x64 --sel
 ```powershell
 ISCC.exe installer\ScreenSelector.iss
 ```
-产物输出位置：`publish\ScreenSelector-Setup-V1.0.0.exe`
+产物输出位置：`publish\ScreenSelector-Setup-V1.2.0.exe`
 
 ---
 
 ## 📦 安装与卸载
 
-1. 运行 `ScreenSelector-Setup-V1.0.0.exe`，默认免管理员权限安装至 `%LOCALAPPDATA%\Programs\ScreenSelector`。
+1. 运行 `ScreenSelector-Setup-V1.2.0.exe`，默认免管理员权限安装至 `%LOCALAPPDATA%\Programs\ScreenSelector`。
 2. 可按需勾选「创建桌面快捷方式」与「开机自动启动（静默驻留系统托盘）」。
 3. 配置文件保存位置：`%LOCALAPPDATA%\ScreenSelector\display_prefs.json`。
 4. 卸载时会自动结束运行中的托盘进程并清理自启动注册表项。
@@ -109,4 +110,4 @@ ISCC.exe installer\ScreenSelector.iss
 
 ## 👤 作者
 
-**代码农场** · V1.0.0
+**代码农场** · V1.2.0

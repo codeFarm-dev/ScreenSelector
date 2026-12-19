@@ -33,6 +33,10 @@ public sealed partial class TrayFlyoutWindow : Window
 
     private bool _allowClose;
     private bool _isShowing;
+    private bool _isSwitcherMode;
+    private List<DisplayMonitor> _lastMonitors = [];
+    private int _highlightedIndex = -1;
+    private Action<int>? _onSwitcherItemClicked;
 
     public TrayFlyoutWindow(
         Func<List<DisplayMonitor>> getMonitors,
@@ -85,6 +89,12 @@ public sealed partial class TrayFlyoutWindow : Window
 
     public void ShowAtTray()
     {
+        _isSwitcherMode = false;
+        _highlightedIndex = -1;
+        _onSwitcherItemClicked = null;
+        FooterButtonsGrid.Visibility = Visibility.Visible;
+        SwitcherHintText.Visibility = Visibility.Collapsed;
+
         List<DisplayMonitor> monitors;
         try
         {
@@ -95,8 +105,76 @@ public sealed partial class TrayFlyoutWindow : Window
             monitors = [];
         }
 
+        _lastMonitors = monitors;
         BuildMenuItems(monitors);
 
+        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, GetDpiScale());
+
+        GetCursorPos(out var pt);
+        var workArea = GetWorkAreaAtPoint(pt);
+
+        double dpiScale = GetDpiScale();
+        int margin = (int)Math.Round(10 * dpiScale);
+        int x = Math.Clamp(pt.X - physicalW / 2, workArea.Left + margin, Math.Max(workArea.Left + margin, workArea.Right - physicalW - margin));
+        int y = Math.Clamp(pt.Y - physicalH - margin, workArea.Top + margin, Math.Max(workArea.Top + margin, workArea.Bottom - physicalH - margin));
+
+        _isShowing = true;
+        _appWindow.MoveAndResize(new RectInt32(x, y, physicalW, physicalH));
+        _appWindow.Show();
+        Activate();
+        SetForegroundWindow(_hwnd);
+        _isShowing = false;
+    }
+
+    /// <summary>
+    /// Win+O 快捷切换模式：在指定显示器的工作区居中显示面板，并高亮指定索引项。
+    /// </summary>
+    public void ShowCenteredOnMonitor(
+        int workLeft,
+        int workTop,
+        int workRight,
+        int workBottom,
+        uint monitorDpi,
+        List<DisplayMonitor> monitors,
+        int highlightedIndex,
+        string hotkeyLetter = "O",
+        Action<int>? onItemClicked = null)
+    {
+        _isSwitcherMode = true;
+        _highlightedIndex = highlightedIndex;
+        _onSwitcherItemClicked = onItemClicked;
+        _lastMonitors = monitors;
+
+        FooterButtonsGrid.Visibility = Visibility.Collapsed;
+        SwitcherHintText.Text = $"按住 Win，按 {hotkeyLetter} 切换 · 松开 Win 执行 · Esc 取消";
+        SwitcherHintText.Visibility = Visibility.Visible;
+
+        BuildMenuItems(monitors);
+
+        double dpiScale = monitorDpi > 0 ? monitorDpi / 96.0 : GetDpiScale();
+        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, dpiScale);
+
+        int margin = (int)Math.Round(12 * dpiScale);
+        int x = Math.Max(workLeft + margin, workRight - physicalW - margin);
+        int y = Math.Max(workTop + margin, workBottom - physicalH - margin);
+
+        _isShowing = true;
+        _appWindow.MoveAndResize(new RectInt32(x, y, physicalW, physicalH));
+        _appWindow.Show();
+        _isShowing = false;
+    }
+
+    public void UpdateHighlightedIndex(int highlightedIndex)
+    {
+        if (!_isSwitcherMode || _highlightedIndex == highlightedIndex)
+            return;
+
+        _highlightedIndex = highlightedIndex;
+        BuildMenuItems(_lastMonitors);
+    }
+
+    private (int PhysicalW, int PhysicalH) MeasureFlyoutPhysicalSize(List<DisplayMonitor> monitors, double dpiScale)
+    {
         const int maxVisibleMonitors = 5;
         bool needScroll = monitors.Count > maxVisibleMonitors;
         MonitorsScrollViewer.VerticalScrollBarVisibility = needScroll
@@ -129,23 +207,7 @@ public sealed partial class TrayFlyoutWindow : Window
             FooterBorder.DesiredSize.Height +
             6; // OuterBorder 边框 + DPI 取整余量，避免末行下边框被分割线裁切
 
-        double dpiScale = GetDpiScale();
-        int physicalW = (int)Math.Round(FlyoutWidth * dpiScale);
-        int physicalH = (int)Math.Ceiling(logicalHeight * dpiScale);
-
-        GetCursorPos(out var pt);
-        var workArea = GetWorkAreaAtPoint(pt);
-
-        int margin = (int)Math.Round(10 * dpiScale);
-        int x = Math.Clamp(pt.X - physicalW / 2, workArea.Left + margin, Math.Max(workArea.Left + margin, workArea.Right - physicalW - margin));
-        int y = Math.Clamp(pt.Y - physicalH - margin, workArea.Top + margin, Math.Max(workArea.Top + margin, workArea.Bottom - physicalH - margin));
-
-        _isShowing = true;
-        _appWindow.MoveAndResize(new RectInt32(x, y, physicalW, physicalH));
-        _appWindow.Show();
-        Activate();
-        SetForegroundWindow(_hwnd);
-        _isShowing = false;
+        return ((int)Math.Round(FlyoutWidth * dpiScale), (int)Math.Ceiling(logicalHeight * dpiScale));
     }
 
     public void HideFlyout()
@@ -161,7 +223,7 @@ public sealed partial class TrayFlyoutWindow : Window
 
     private void TrayFlyoutWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
-        if (!_isShowing && args.WindowActivationState == WindowActivationState.Deactivated)
+        if (!_isSwitcherMode && !_isShowing && args.WindowActivationState == WindowActivationState.Deactivated)
         {
             HideFlyout();
         }
@@ -199,20 +261,28 @@ public sealed partial class TrayFlyoutWindow : Window
         }
         else
         {
-            foreach (var mon in monitors)
+            for (int i = 0; i < monitors.Count; i++)
             {
+                var mon = monitors[i];
+                int itemIndex = i;
                 bool isOnlyActive = mon.IsEnabled && enabledCount == 1;
                 string subtitle = mon.ResolutionText + (isOnlyActive ? " · 当前仅显示" : (mon.IsEnabled ? " · 已启用" : " · 已断开"));
                 var key = mon.Key;
+                bool isSelected = _isSwitcherMode ? (itemIndex == _highlightedIndex) : isOnlyActive;
 
                 var item = CreateFlyoutItem(
                     glyph: "\uE7F4",
                     title: $"{mon.DisplayNumber}. {mon.FriendlyName}",
                     subtitle: subtitle,
-                    isSelected: isOnlyActive,
+                    isSelected: isSelected,
                     isEnabled: true,
                     onClick: () =>
                     {
+                        if (_isSwitcherMode && _onSwitcherItemClicked != null)
+                        {
+                            _onSwitcherItemClicked(itemIndex);
+                            return;
+                        }
                         HideFlyout();
                         _onSelectOnlyMonitor(key);
                     });
@@ -225,41 +295,74 @@ public sealed partial class TrayFlyoutWindow : Window
         bool isOnlySecond = enabledCount == 1 && secondMon != null && secondMon.IsEnabled;
         bool isOnlyPrimary = enabledCount == 1 && primaryMon != null && primaryMon.IsEnabled;
 
+        int extendIndex = monitors.Count;
+        int secondIndex = monitors.Count + 1;
+        int primaryIndex = monitors.Count + 2;
+
+        bool extendSelected = _isSwitcherMode ? (_highlightedIndex == extendIndex) : isExtend;
+        bool secondSelected = _isSwitcherMode ? (_highlightedIndex == secondIndex) : isOnlySecond;
+        bool primarySelected = _isSwitcherMode ? (_highlightedIndex == primaryIndex) : isOnlyPrimary;
+
         ModesSection.Children.Add(CreateFlyoutItem(
-            iconElement: CreateProjectionPairIcon(leftActive: true, rightActive: true, isExtend, monitors.Count >= 2),
+            iconElement: CreateProjectionPairIcon(leftActive: true, rightActive: true, extendSelected, monitors.Count >= 2),
             title: "扩展",
             subtitle: null,
-            isSelected: isExtend,
+            isSelected: extendSelected,
             isEnabled: monitors.Count >= 2,
             onClick: () =>
             {
+                if (_isSwitcherMode && _onSwitcherItemClicked != null)
+                {
+                    _onSwitcherItemClicked(extendIndex);
+                    return;
+                }
                 HideFlyout();
                 _onExtend();
             }));
 
         ModesSection.Children.Add(CreateFlyoutItem(
-            iconElement: CreateProjectionPairIcon(leftActive: false, rightActive: true, isOnlySecond, secondMon != null),
+            iconElement: CreateProjectionPairIcon(leftActive: false, rightActive: true, secondSelected, secondMon != null),
             title: "仅第二屏幕",
             subtitle: null,
-            isSelected: isOnlySecond,
+            isSelected: secondSelected,
             isEnabled: secondMon != null,
             onClick: () =>
             {
+                if (_isSwitcherMode && _onSwitcherItemClicked != null)
+                {
+                    _onSwitcherItemClicked(secondIndex);
+                    return;
+                }
                 HideFlyout();
                 _onSecondOnly();
             }));
 
         ModesSection.Children.Add(CreateFlyoutItem(
-            iconElement: CreateProjectionPairIcon(leftActive: true, rightActive: false, isOnlyPrimary, primaryMon != null),
+            iconElement: CreateProjectionPairIcon(leftActive: true, rightActive: false, primarySelected, primaryMon != null),
             title: "仅主屏幕",
             subtitle: null,
-            isSelected: isOnlyPrimary,
+            isSelected: primarySelected,
             isEnabled: primaryMon != null,
             onClick: () =>
             {
+                if (_isSwitcherMode && _onSwitcherItemClicked != null)
+                {
+                    _onSwitcherItemClicked(primaryIndex);
+                    return;
+                }
                 HideFlyout();
                 _onPrimaryOnly();
             }));
+
+        // Win+O 模式下如果选中的是超出 5 行的显示器，自动滚动到可视范围内
+        if (_isSwitcherMode && _highlightedIndex >= 0 && _highlightedIndex < MonitorsSection.Children.Count)
+        {
+            var child = MonitorsSection.Children[_highlightedIndex];
+            if (child is FrameworkElement fe)
+            {
+                fe.StartBringIntoView();
+            }
+        }
     }
 
     private static FrameworkElement CreateProjectionPairIcon(
@@ -393,7 +496,7 @@ public sealed partial class TrayFlyoutWindow : Window
         {
             Text = title,
             FontSize = 13.5,
-            FontWeight = isSelected ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
             Foreground = isEnabled ? primaryText : secondaryText,
             TextTrimming = TextTrimming.CharacterEllipsis
         });
@@ -410,46 +513,43 @@ public sealed partial class TrayFlyoutWindow : Window
         Grid.SetColumn(textStack, 1);
         rowGrid.Children.Add(textStack);
 
-        // 右侧选中勾号
-        if (isSelected)
+        // 右侧选中勾号（始终占位，仅切换 Opacity 避免切换选中项时行高/布局抖动）
+        var checkIcon = new FontIcon
         {
-            var checkIcon = new FontIcon
-            {
-                Glyph = "\uE73E",
-                FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(4, 0, 4, 0),
-                Foreground = accentBrush
-            };
-            Grid.SetColumn(checkIcon, 2);
-            rowGrid.Children.Add(checkIcon);
-        }
+            Glyph = "\uE73E",
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 4, 0),
+            Foreground = accentBrush,
+            Opacity = isSelected ? 1.0 : 0.0
+        };
+        Grid.SetColumn(checkIcon, 2);
+        rowGrid.Children.Add(checkIcon);
 
-        // 外层容器带 Win11 左侧蓝色竖条选中指示器
+        // 外层容器带 Win11 左侧蓝色竖条选中指示器（始终占位，仅切换 Opacity）
         var innerContainer = new Grid { IsHitTestVisible = false };
         innerContainer.Children.Add(rowGrid);
 
-        if (isSelected)
+        innerContainer.Children.Add(new Border
         {
-            innerContainer.Children.Add(new Border
-            {
-                Width = 3.5,
-                Height = subtitle != null ? 24 : 20,
-                CornerRadius = new CornerRadius(2),
-                Background = accentBrush,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(-8, 0, 0, 0)
-            });
-        }
+            Width = 3.5,
+            Height = subtitle != null ? 24 : 20,
+            CornerRadius = new CornerRadius(2),
+            Background = accentBrush,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(-8, 0, 0, 0),
+            Opacity = isSelected ? 1.0 : 0.0
+        });
 
         var border = new Border
         {
+            Height = subtitle != null ? 56 : 42,
             Background = isSelected ? selectedNormalBg : transparentBrush,
             BorderBrush = isSelected ? selectedBorder : transparentBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(10, subtitle != null ? 8 : 10, 10, subtitle != null ? 8 : 10),
+            Padding = new Thickness(10, 0, 10, 0),
             Opacity = isEnabled ? 1.0 : 0.45,
             Child = innerContainer
         };

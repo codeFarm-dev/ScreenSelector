@@ -62,59 +62,70 @@
                 <StackPanel x:Name="ModesSection" Spacing="4" />
             </StackPanel>
 
-            <!-- 底部操作栏（仿“更多显示设置”区域，改为显示主界面与退出） -->
+            <!-- 底部操作栏（普通模式：显示主界面与退出；Win+O 模式：显示快捷键操作提示） -->
             <Border Grid.Row="3"
                     x:Name="FooterBorder"
                     Background="{ThemeResource LayerOnAcrylicFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     BorderThickness="0,1,0,0"
                     Padding="8,6,8,6">
-                <Grid ColumnSpacing="4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+                <Grid>
+                    <Grid x:Name="FooterButtonsGrid" ColumnSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
 
-                    <Border Grid.Column="0"
-                            x:Name="ShowMainWindowBtn"
-                            Background="Transparent"
-                            BorderBrush="Transparent"
-                            BorderThickness="1"
-                            Padding="10,7,10,7"
-                            CornerRadius="6"
-                            PointerEntered="FooterBtn_PointerEntered"
-                            PointerExited="FooterBtn_PointerExited"
-                            PointerPressed="FooterBtn_PointerPressed"
-                            PointerReleased="ShowMainWindowBtn_PointerReleased">
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <FontIcon Glyph="&#xE713;" FontSize="13.5" />
-                            <TextBlock Text="显示主界面" FontSize="13" />
-                        </StackPanel>
-                    </Border>
+                        <Border Grid.Column="0"
+                                x:Name="ShowMainWindowBtn"
+                                Background="Transparent"
+                                BorderBrush="Transparent"
+                                BorderThickness="1"
+                                Padding="10,7,10,7"
+                                CornerRadius="6"
+                                PointerEntered="FooterBtn_PointerEntered"
+                                PointerExited="FooterBtn_PointerExited"
+                                PointerPressed="FooterBtn_PointerPressed"
+                                PointerReleased="ShowMainWindowBtn_PointerReleased">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE713;" FontSize="13.5" />
+                                <TextBlock Text="显示主界面" FontSize="13" />
+                            </StackPanel>
+                        </Border>
 
-                    <Rectangle Grid.Column="1"
-                               Width="1"
-                               Height="18"
+                        <Rectangle Grid.Column="1"
+                                   Width="1"
+                                   Height="18"
+                                   VerticalAlignment="Center"
+                                   Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Border Grid.Column="2"
+                                x:Name="ExitBtn"
+                                Background="Transparent"
+                                BorderBrush="Transparent"
+                                BorderThickness="1"
+                                Padding="12,7,12,7"
+                                CornerRadius="6"
+                                PointerEntered="FooterBtn_PointerEntered"
+                                PointerExited="FooterBtn_PointerExited"
+                                PointerPressed="FooterBtn_PointerPressed"
+                                PointerReleased="ExitBtn_PointerReleased">
+                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE7E8;" FontSize="13" />
+                                <TextBlock Text="退出" FontSize="13" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <TextBlock x:Name="SwitcherHintText"
+                               Text="按住 Win，按 O 切换 · 松开 Win 执行 · Esc 取消"
+                               FontSize="12"
+                               Visibility="Collapsed"
+                               HorizontalAlignment="Center"
                                VerticalAlignment="Center"
-                               Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
-
-                    <Border Grid.Column="2"
-                            x:Name="ExitBtn"
-                            Background="Transparent"
-                            BorderBrush="Transparent"
-                            BorderThickness="1"
-                            Padding="12,7,12,7"
-                            CornerRadius="6"
-                            PointerEntered="FooterBtn_PointerEntered"
-                            PointerExited="FooterBtn_PointerExited"
-                            PointerPressed="FooterBtn_PointerPressed"
-                            PointerReleased="ExitBtn_PointerReleased">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                            <FontIcon Glyph="&#xE7E8;" FontSize="13" />
-                            <TextBlock Text="退出" FontSize="13" />
-                        </StackPanel>
-                    </Border>
+                               Padding="4,6,4,6"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </Grid>
             </Border>
         </Grid>

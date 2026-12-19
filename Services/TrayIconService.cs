@@ -214,12 +214,7 @@ public sealed class TrayIconService : IDisposable
         if (msg == WM_TRAYICON)
         {
             uint mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (mouseMsg is WM_LBUTTONUP or WM_LBUTTONDBLCLK)
-            {
-                _onShowWindow();
-                return IntPtr.Zero;
-            }
-            if (mouseMsg is WM_RBUTTONUP or WM_CONTEXTMENU)
+            if (mouseMsg is WM_LBUTTONUP or WM_LBUTTONDBLCLK or WM_RBUTTONUP or WM_CONTEXTMENU)
             {
                 _onShowFlyout();
                 return IntPtr.Zero;

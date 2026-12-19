@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
     private bool _hasChanges;
     private bool _suppressToggleEvents;
     private bool _suppressStartupEvent;
+    private bool _suppressHotkeyEvent;
     private bool _isDialogOpen;
 
     // 布局画布缩放参数（像素坐标 <-> 画布坐标）
@@ -50,7 +51,12 @@ public sealed partial class MainWindow : Window
     private TrayIconService? _trayService;
     private TrayFlyoutWindow? _trayFlyoutWindow;
     private DisplayChangeWatcher? _displayWatcher;
+    private WinOHotkeyService? _winOHotkeyService;
     private DispatcherTimer? _displayRefreshDebounceTimer;
+    private readonly List<TrayFlyoutWindow> _switcherOverlays = [];
+    private List<DisplayMonitor> _switcherMonitors = [];
+    private int _switcherIndex;
+    private bool _switcherOpen;
     private bool _isExiting;
 
     public MainWindow(bool startMinimized = false)
@@ -58,6 +64,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ConfigureWindow();
         InitializeTrayIcon();
+        InitializeHotkeySelector();
         InitializeStartupToggle();
         LoadDisplays();
 
@@ -65,6 +72,41 @@ public sealed partial class MainWindow : Window
         {
             _appWindow?.Hide();
         }
+    }
+
+    private void InitializeHotkeySelector()
+    {
+        string letter = HotkeySettingsService.LoadLetter();
+        _winOHotkeyService?.SetTargetLetter(letter);
+
+        _suppressHotkeyEvent = true;
+        foreach (var item in HotkeyLetterComboBox.Items)
+        {
+            if (item is ComboBoxItem cbi && string.Equals(cbi.Tag as string, letter, StringComparison.OrdinalIgnoreCase))
+            {
+                HotkeyLetterComboBox.SelectedItem = cbi;
+                break;
+            }
+        }
+        if (HotkeyLetterComboBox.SelectedItem == null && HotkeyLetterComboBox.Items.Count > 0)
+        {
+            HotkeyLetterComboBox.SelectedIndex = 0;
+        }
+        _suppressHotkeyEvent = false;
+    }
+
+    private void HotkeyLetterComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressHotkeyEvent || HotkeyLetterComboBox.SelectedItem is not ComboBoxItem cbi)
+            return;
+
+        string? letter = cbi.Tag as string;
+        if (string.IsNullOrWhiteSpace(letter))
+            return;
+
+        _winOHotkeyService?.SetTargetLetter(letter);
+        HotkeySettingsService.SaveLetter(letter);
+        ShowInfo("快捷键已更新", $"现在可以使用 Win + {letter} 打开多屏快切菜单。", InfoBarSeverity.Success);
     }
 
     private void InitializeStartupToggle()
@@ -100,7 +142,7 @@ public sealed partial class MainWindow : Window
         var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
         _appWindow.Title = "ScreenSelector - 多屏快切";
-        _appWindow.Resize(new SizeInt32(700, 800));
+        RestoreOrCenterWindow();
 
         string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
         if (File.Exists(iconPath))
@@ -108,7 +150,7 @@ public sealed partial class MainWindow : Window
             _appWindow.SetIcon(iconPath);
         }
 
-        // 关闭窗口时隐藏到系统托盘，而不是直接退出进程
+        // 关闭窗口时保存位置大小并隐藏到系统托盘，而不是直接退出进程
         _appWindow.Closing += AppWindow_Closing;
 
         // 监听 Windows 系统级显示变更事件（分辨率、刷新率、缩放比例、插拔屏幕等）
@@ -167,10 +209,263 @@ public sealed partial class MainWindow : Window
             fallbackIconPath: Path.Combine(assetsDir, "AppIcon.ico"),
             onShowFlyout: () => DispatcherQueue.TryEnqueue(() => _trayFlyoutWindow?.ShowAtTray()),
             onShowWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray));
+
+        // 注册全局 Win+O 快捷切换器（按住 Win 连按 O 循环选择，松开 Win 自动执行）
+        _winOHotkeyService = new WinOHotkeyService(
+            onCyclePressed: () => DispatcherQueue.TryEnqueue(HandleWinOCyclePressed),
+            onCommitRequested: () => DispatcherQueue.TryEnqueue(HandleWinOCommitRequested),
+            onCancelRequested: () => DispatcherQueue.TryEnqueue(CloseWinOSwitcher));
+    }
+
+    private void HandleWinOCyclePressed()
+    {
+        if (!_switcherOpen)
+        {
+            _trayFlyoutWindow?.HideFlyout();
+
+            try
+            {
+                _switcherMonitors = _displayService.GetMonitors();
+            }
+            catch
+            {
+                _switcherMonitors = [];
+            }
+
+            if (_switcherMonitors.Count == 0)
+            {
+                _winOHotkeyService?.EndSessionSilently();
+                return;
+            }
+
+            // 初始选中项：当前正在使用的模式/显示器
+            int enabledCount = _switcherMonitors.Count(m => m.IsEnabled);
+            if (enabledCount >= 2)
+            {
+                _switcherIndex = _switcherMonitors.Count; // 扩展
+            }
+            else
+            {
+                int activeIdx = _switcherMonitors.FindIndex(m => m.IsEnabled);
+                _switcherIndex = activeIdx >= 0 ? activeIdx : 0;
+            }
+
+            // 在所有当前启用的显示器上同时居中弹出菜单
+            CloseSwitcherOverlayWindows();
+            var activeRects = EnumActiveMonitorWorkAreas();
+            foreach (var rect in activeRects)
+            {
+                var overlay = new TrayFlyoutWindow(
+                    getMonitors: () => _switcherMonitors,
+                    onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
+                    onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
+                    onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
+                    onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
+                    onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
+                    onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
+
+                overlay.ShowCenteredOnMonitor(
+                    rect.Left,
+                    rect.Top,
+                    rect.Right,
+                    rect.Bottom,
+                    rect.Dpi,
+                    _switcherMonitors,
+                    _switcherIndex,
+                    hotkeyLetter: _winOHotkeyService?.CurrentLetter ?? "O",
+                    onItemClicked: clickedIdx =>
+                    {
+                        _switcherIndex = clickedIdx;
+                        _winOHotkeyService?.EndSessionSilently();
+                        HandleWinOCommitRequested();
+                    });
+                _switcherOverlays.Add(overlay);
+            }
+
+            _switcherOpen = true;
+            return;
+        }
+
+        // 已打开状态下再次按 O：按顺序向下循环选中（自动跳过不可用项）
+        int totalItems = _switcherMonitors.Count + 3;
+        if (totalItems <= 0)
+            return;
+
+        int next = _switcherIndex;
+        for (int i = 0; i < totalItems; i++)
+        {
+            next = (next + 1) % totalItems;
+            if (IsSwitcherItemEnabled(next))
+                break;
+        }
+
+        _switcherIndex = next;
+        foreach (var overlay in _switcherOverlays)
+        {
+            overlay.UpdateHighlightedIndex(_switcherIndex);
+        }
+    }
+
+    private bool IsSwitcherItemEnabled(int index)
+    {
+        int count = _switcherMonitors.Count;
+        if (index < 0 || index >= count + 3)
+            return false;
+        if (index < count)
+            return true;
+        if (index == count) // 扩展
+            return count >= 2;
+        if (index == count + 1) // 仅第二屏幕
+            return count >= 2;
+        return count >= 1; // 仅主屏幕
+    }
+
+    private void HandleWinOCommitRequested()
+    {
+        if (!_switcherOpen)
+            return;
+
+        int chosenIndex = _switcherIndex;
+        var monitorsSnapshot = _switcherMonitors;
+        CloseWinOSwitcher();
+
+        if (monitorsSnapshot.Count == 0)
+            return;
+
+        int count = monitorsSnapshot.Count;
+        if (chosenIndex >= 0 && chosenIndex < count)
+        {
+            SwitchToOnlyMonitorFromTray(monitorsSnapshot[chosenIndex].Key);
+        }
+        else if (chosenIndex == count)
+        {
+            SwitchToExtendFromTray();
+        }
+        else if (chosenIndex == count + 1)
+        {
+            SwitchToSecondOnlyFromTray();
+        }
+        else if (chosenIndex == count + 2)
+        {
+            SwitchToPrimaryOnlyFromTray();
+        }
+    }
+
+    private void CloseWinOSwitcher()
+    {
+        _switcherOpen = false;
+        CloseSwitcherOverlayWindows();
+    }
+
+    private void CloseSwitcherOverlayWindows()
+    {
+        foreach (var overlay in _switcherOverlays)
+        {
+            try { overlay.ForceClose(); } catch { }
+        }
+        _switcherOverlays.Clear();
+    }
+
+    private static List<(int Left, int Top, int Right, int Bottom, uint Dpi)> EnumActiveMonitorWorkAreas()
+    {
+        var list = new List<(int, int, int, int, uint)>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMonitor, _, _, _) =>
+        {
+            var info = new NativeMonitorInfo { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMonitorInfo>() };
+            if (GetMonitorInfoW(hMonitor, ref info))
+            {
+                uint dpi = 96;
+                if (GetDpiForMonitorNative(hMonitor, 0, out uint dpiX, out _) == 0 && dpiX > 0)
+                {
+                    dpi = dpiX;
+                }
+                list.Add((info.rcWork.Left, info.rcWork.Top, info.rcWork.Right, info.rcWork.Bottom, dpi));
+            }
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct NativeMonitorInfo
+    {
+        public int cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref NativeMonitorInfo lpmi);
+
+    [System.Runtime.InteropServices.DllImport("shcore.dll", EntryPoint = "GetDpiForMonitor")]
+    private static extern int GetDpiForMonitorNative(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    private void RestoreOrCenterWindow()
+    {
+        if (_appWindow == null)
+            return;
+
+        var saved = WindowStateService.Load();
+        var activeAreas = EnumActiveMonitorWorkAreas();
+
+        if (saved != null)
+        {
+            // 检查上次保存的窗口是否仍在当前可见显示器范围内（防止断开副屏后窗口丢失在屏外）
+            bool isVisibleOnAnyMonitor = activeAreas.Any(a =>
+                saved.X + saved.Width > a.Left + 40 &&
+                saved.X < a.Right - 40 &&
+                saved.Y + saved.Height > a.Top + 40 &&
+                saved.Y < a.Bottom - 40);
+
+            if (isVisibleOnAnyMonitor)
+            {
+                _appWindow.MoveAndResize(new RectInt32(saved.X, saved.Y, saved.Width, saved.Height));
+                return;
+            }
+        }
+
+        // 无记忆或上次位置已失效时，默认在主屏幕工作区居中显示（700 × 800）
+        const int defaultW = 700;
+        const int defaultH = 800;
+        var primaryArea = DisplayArea.Primary.WorkArea;
+        int w = Math.Min(defaultW, Math.Max(480, primaryArea.Width - 40));
+        int h = Math.Min(defaultH, Math.Max(420, primaryArea.Height - 40));
+        int x = primaryArea.X + (primaryArea.Width - w) / 2;
+        int y = primaryArea.Y + (primaryArea.Height - h) / 2;
+        _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
+    }
+
+    private void SaveCurrentWindowState()
+    {
+        if (_appWindow == null || !_appWindow.IsVisible)
+            return;
+
+        if (_appWindow.Presenter is OverlappedPresenter presenter && presenter.State != OverlappedPresenterState.Restored)
+            return;
+
+        var pos = _appWindow.Position;
+        var size = _appWindow.Size;
+        WindowStateService.Save(pos.X, pos.Y, size.Width, size.Height);
     }
 
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
+        SaveCurrentWindowState();
         if (!_isExiting)
         {
             args.Cancel = true;
@@ -183,6 +478,7 @@ public sealed partial class MainWindow : Window
         if (_appWindow == null)
             return;
 
+        RestoreOrCenterWindow();
         _appWindow.Show();
         if (_appWindow.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
         {
@@ -345,8 +641,12 @@ public sealed partial class MainWindow : Window
 
     private void ExitApplication()
     {
+        SaveCurrentWindowState();
         _isExiting = true;
         CloseIdentifyWindows();
+        CloseWinOSwitcher();
+        _winOHotkeyService?.Dispose();
+        _winOHotkeyService = null;
         _displayRefreshDebounceTimer?.Stop();
         _displayRefreshDebounceTimer = null;
         _displayWatcher?.Dispose();
@@ -958,7 +1258,7 @@ public sealed partial class MainWindow : Window
             {
                 Background = cardBrush,
                 BorderBrush = isSelected ? accentBrush : strokeBrush,
-                BorderThickness = new Thickness(isSelected ? 1.5 : 1),
+                BorderThickness = new Thickness(1.5),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(14, 10, 14, 10),
                 Tag = mon.Key,
@@ -982,7 +1282,6 @@ public sealed partial class MainWindow : Window
         {
             bool isSelected = kv.Key == _selectedKey;
             kv.Value.BorderBrush = isSelected ? accentBrush : strokeBrush;
-            kv.Value.BorderThickness = new Thickness(isSelected ? 1.5 : 1);
         }
     }
 
@@ -1002,13 +1301,11 @@ public sealed partial class MainWindow : Window
         var selected = _workingMonitors.FirstOrDefault(m => m.Key == _selectedKey);
         if (selected == null)
         {
-            SelectedSummaryText.Text = "未检测到显示器";
             OnlySelectedButton.IsEnabled = false;
             SetPrimaryButton.IsEnabled = false;
             return;
         }
 
-        SelectedSummaryText.Text = $"已选：{selected.DisplayNumber} 号 · {selected.FriendlyName}（{selected.StatusText}）";
         OnlySelectedButton.IsEnabled = _workingMonitors.Count > 1 &&
                                        !(selected.IsEnabled && _workingMonitors.Count(m => m.IsEnabled) == 1);
         SetPrimaryButton.IsEnabled = selected.IsEnabled && !selected.IsPrimary;
@@ -1193,7 +1490,7 @@ public sealed partial class MainWindow : Window
         });
         meta.Children.Add(new TextBlock
         {
-            Text = "版本：V1.0.0   ·   作者：代码农场",
+            Text = "版本：V1.2.0   ·   作者：代码农场",
             FontSize = 12.5,
             Foreground = secondaryBrush
         });
@@ -1222,6 +1519,7 @@ public sealed partial class MainWindow : Window
             "• 识别与主屏：点击「识别」在各屏显示编号；点击「设为主显示器」切换主屏。",
             "• 安全回滚：点击「应用」后有 15 秒确认倒计时，未确认将自动恢复原设置。",
             "• 系统托盘：关闭窗口隐藏至托盘；右键托盘图标可弹出 Win11 投影风格快捷菜单，一键切换单屏或扩展模式。",
+            "• Win+O 快捷切换：在任意屏幕按住 Win 并按 O，在所有屏幕上同时弹出切换面板；按住 Win 不放连按 O 循环选择，松开 Win 自动执行（Esc 取消）。",
             "• 偏好记忆：自动记住每台显示器的刷新率、分辨率与多屏相对位置；切换不相邻屏幕时自动贴合。"
         ];
 

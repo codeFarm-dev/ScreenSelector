@@ -23,6 +23,9 @@
 - `Services/DisplayPreferencesService.cs`：将每台显示器的刷新率分数、完整 `TargetMode` 信号参数、分辨率、旋转/缩放及多屏相对坐标持久化保存到 `%LOCALAPPDATA%\ScreenSelector\display_prefs.json`。
 - `Services/DisplayChangeWatcher.cs`：通过 `comctl32.dll` `SetWindowSubclass` 在主窗口监听 `WM_DISPLAYCHANGE`、`WM_DPICHANGED` 与 DPI 相关 `WM_SETTINGCHANGE` 消息，实时感知系统显示设置变更。
 - `Services/StartupService.cs`：通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 管理开机自启动（无需管理员权限，启动参数携带 `--minimized` 静默驻留系统托盘）。
+- `Services/WinOHotkeyService.cs`：全局 `WH_KEYBOARD_LL` 低级键盘钩子，拦截 `Win + O`（抑制系统保留行为并防止松开 `Win` 弹出开始菜单），支持按住 `Win` 连按 `O` 循环切换、`松开 Win` 自动提交、`Esc` 取消。
+- `Services/WindowStateService.cs`：将主窗口上次的位置与大小持久化至 `%LOCALAPPDATA%\ScreenSelector\window_state.json`。
+- `Services/HotkeySettingsService.cs`：持久化保存快捷菜单触发字母键（`Win + O / Y / J / B`，默认 `O`）至 `%LOCALAPPDATA%\ScreenSelector\hotkey_settings.json`。
 - `MainWindow.xaml` / `MainWindow.xaml.cs`：Mica 材质主窗口，包含：
   - 交互式多屏排列画布（按真实分辨率比例缩放、拖拽排序、边缘自动吸附、点击选中）；
   - 屏幕启用/断开开关列表（禁止关闭最后一块启用屏幕、一键设为主屏）；
@@ -91,3 +94,15 @@
 - **2026-12-19**：确定中文名称为 **「多屏快切」**，统一更新窗口标题、托盘提示、右键面板标题、关于弹窗、`ScreenSelector.csproj` 的 `Product` 与 Inno Setup `AppVerName`，并重新发布全部产物。
 - **2026-12-19**：为 Inno Setup 6.4.3 下载官方 `is-6_4_3` `ChineseSimplified.isl`，将 `installer\ScreenSelector.iss` 安装向导、附加选项、快捷方式与完成启动项全部中文化，重新生成 `publish\ScreenSelector-Setup-V1.0.0.exe`（`42.6 MB`）。
 - **2026-12-19**：创建 `.gitignore` 与 `README.md`，初始化 Git 仓库并推送至 `https://github.com/codeFarm-dev/ScreenSelector.git`。
+- **2026-12-19**：新增全局 **`Win + O`** 多屏快捷切换器（`Services/WinOHotkeyService.cs` + `TrayFlyoutWindow` 切换器模式）：按住 `Win` 并按 `O` 在所有当前启用显示器右下角同时弹出面板（留 `12px` 边距，仿 Win11 投影菜单位置）；按住 `Win` 不放连按 `O` 依次循环选中所有显示器与「扩展 / 仅第二屏幕 / 仅主屏幕」；松开 `Win` 自动执行选中项（并抑制误弹开始菜单），按 `Esc` 取消；同步更新「关于」弹窗说明，`dotnet build` 成功（0 警告 0 错误）。
+- **2026-12-19**：调整系统托盘图标点击逻辑（`TrayIconService.cs`）：左键、双击与右键点击均统一弹出快捷菜单，仅在菜单中选择「显示主界面」时打开主窗口。
+- **2026-12-19**：修复 `Win + O` 菜单循环切换选中项时菜单项上下抖动的问题（`TrayFlyoutWindow.xaml.cs`）：固定显示器行高为 `56px`、模式行高为 `42px`，左侧竖条与右侧对勾始终占位并仅切换 `Opacity`，同时统一标题 `FontWeight` 避免字重变化引发基线跳动。
+- **2026-12-19**：调整启动行为（`App.xaml.cs`）：无论是否携带 `--minimized` 参数，程序启动时默认均隐藏主界面静默驻留系统托盘，仅在托盘菜单点击「显示主界面」时打开主窗口。
+- **2026-12-19**：新增主窗口位置与大小记忆（`Services/WindowStateService.cs`）：显示时优先恢复上次保存且仍在可见屏幕范围内的位置与大小；无记录或位置失效时自动在主屏幕工作区居中显示（默认 `700 × 800`）。
+- **2026-12-19**：版本号升级至 **`V1.1.0`**（同步更新 `ScreenSelector.csproj`、关于弹窗、`installer\ScreenSelector.iss`、`README.md`），重新发布 `ScreenSelector-win-x64-V1.1.0.zip` 与中文安装包 `publish\ScreenSelector-Setup-V1.1.0.exe`。
+- **2026-12-19**：主界面底部「开机自启动」改为水平同行布局，文案简化为「自启动」，重新发布更新 `V1.1.0` 全部产物。
+- **2026-12-19**：移除主界面底部提示文字，新增快捷菜单快捷键自定义（固定 `Win +` 字母下拉框，默认 `O`，可选 `O / Y / J / B`）；新增 `HotkeySettingsService.cs` 持久化配置，`WinOHotkeyService` 支持运行时动态切换按键并同步更新弹出面板提示文案，重新打包 `V1.1.0`。
+- **2026-12-19**：收紧主界面底部栏高度为 `32px`（压缩 `ComboBox`、`ToggleSwitch` 与底边距），并重新打包更新 `V1.1.0`。
+- **2026-12-19**：新增全局单实例限制（`App.xaml.cs` 中使用命名互斥体 `Local\ScreenSelector_SingleInstance_Mutex`，重复启动时直接静默退出避免多托盘/多钩子冲突）；版本号升级至 **`V1.2.0`**（同步更新 `ScreenSelector.csproj`、关于弹窗、`installer\ScreenSelector.iss`、`README.md`），打包发布 `ScreenSelector-win-x64-V1.2.0.zip` 与中文安装包 `publish\ScreenSelector-Setup-V1.2.0.exe`。
+- **2026-12-19**：修复主界面已连接显示器列表切换选中项时其他卡片上下偏移 1px 的问题（`MainWindow.xaml.cs`）：统一固定所有卡片 `BorderThickness="1.5"`，选中切换仅更改 `BorderBrush`，并重新打包 `V1.2.0`。
+- **2026-12-19**：移除主界面操作栏左侧「已选：xxx」提示文字（保留按钮右对齐占位），并重新打包更新 `V1.2.0`。
