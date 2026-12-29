@@ -1,15 +1,20 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Win32;
 using ScreenSelector.Models;
 using ScreenSelector.Services;
 using Windows.Graphics;
 using Windows.UI;
+using Windows.UI.ViewManagement;
+using WinRT;
 using WinRT.Interop;
 
 namespace ScreenSelector;
@@ -19,12 +24,17 @@ namespace ScreenSelector;
 /// </summary>
 public sealed partial class TrayFlyoutWindow : Window
 {
+    private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWCP_ROUND = 2;
     private const int FlyoutWidth = 316;
 
     private readonly AppWindow _appWindow;
     private readonly IntPtr _hwnd;
+    private DesktopAcrylicController? _acrylicController;
+    private MicaController? _micaFallbackController;
+    private SystemBackdropConfiguration? _backdropConfig;
     private readonly Func<List<DisplayMonitor>> _getMonitors;
     private readonly Func<List<DisplayProfile>> _getProfiles;
     private readonly Action<string> _onSelectOnlyMonitor;
@@ -39,12 +49,13 @@ public sealed partial class TrayFlyoutWindow : Window
     private bool _allowClose;
     private bool _isShowing;
     private bool _isSwitcherMode;
+    private bool _isSystemDark = true;
     private List<DisplayMonitor> _lastMonitors = [];
     private List<DisplayProfile> _lastProfiles = [];
     private int _highlightedIndex = -1;
     private Action<int>? _onSwitcherItemClicked;
 
-    // 弹出/关闭滑入滑出动画状态（仿 Win+P 投影菜单从下往上滑入、从上往下滑出）
+    // 弹出/关闭非线性动画状态（仿 Windows 11 控制中心 / 快速设置 Fluent Cubic-Bezier 曲线）
     private bool _isAnimating;
     private bool _isClosingAnimation;
     private long _animationStartTimestamp;
@@ -54,13 +65,13 @@ public sealed partial class TrayFlyoutWindow : Window
     private int _animationStartY;
     private int _animationEndY;
     private int _animationCurrentY;
-    private double _animationStartOpacity;
-    private double _animationEndOpacity;
-    private double _animationSlidePx;
     private Action? _onCloseAnimationCompleted;
-    private const double OpenAnimationDurationMs = 220.0;
-    private const double CloseAnimationDurationMs = 170.0;
-    private const double AnimationSlideDistanceLogical = 48.0;
+    private readonly TranslateTransform _contentSlideTransform = new();
+    private const double OpenAnimationDurationMs = 240.0;
+    private const double CloseAnimationDurationMs = 150.0;
+    private const double OpenSlideDistanceLogical = 60.0;
+    private const double CloseSlideDistanceLogical = 68.0;
+    private const double ContentParallaxLogical = 8.0;
 
     // 失焦自动隐藏防抖时间戳，避免点击托盘图标时“先失焦隐藏、再立刻重新弹出”
     private long _lastDeactivatedHideTimestamp;
@@ -98,16 +109,25 @@ public sealed partial class TrayFlyoutWindow : Window
 
         if (_appWindow.Presenter is OverlappedPresenter presenter)
         {
-            presenter.SetBorderAndTitleBar(false, false);
             presenter.IsResizable = false;
             presenter.IsMinimizable = false;
             presenter.IsMaximizable = false;
             presenter.IsAlwaysOnTop = true;
+            // 保留 Win11 原生 1px 抗锯齿 DWM 边框与柔和阴影，仅移除标题栏（避免 XAML 边框与 DWM 圆角裁剪冲突产生毛刺）
+            presenter.SetBorderAndTitleBar(true, false);
         }
 
-        // 启用 Win11 原生圆角
+        // 启用 Win11 原生 8px 圆角，并关闭 DWM 默认开关窗过渡动画（避免自定义下滑收起结束后被 DWM 额外定格淡出 ~150ms）
         int cornerPref = DWMWCP_ROUND;
         DwmSetWindowAttribute(_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
+        int disableTransitions = 1;
+        DwmSetWindowAttribute(_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disableTransitions, sizeof(int));
+
+        // 挂载原生 Windows 11 亚克力毛玻璃（Thin Acrylic）材质（与 Win11 任务栏/快速设置/Win+P 投影菜单一致的实时半透明效果），
+        // 并保持 IsInputActive=true 确保非激活状态（如 Win+O）也始终保持半透明
+        OuterBorder.RenderTransform = _contentSlideTransform;
+        SetupAcrylicBackdrop();
+        RefreshSystemTheme();
 
         _appWindow.Closing += (_, args) =>
         {
@@ -118,7 +138,133 @@ public sealed partial class TrayFlyoutWindow : Window
             }
         };
 
+        Closed += (_, _) => DisposeBackdrop();
         Activated += TrayFlyoutWindow_Activated;
+    }
+
+    private void SetupAcrylicBackdrop()
+    {
+        _backdropConfig = new SystemBackdropConfiguration
+        {
+            IsInputActive = true
+        };
+
+        if (DesktopAcrylicController.IsSupported())
+        {
+            _acrylicController = new DesktopAcrylicController
+            {
+                Kind = DesktopAcrylicKind.Thin
+            };
+            _acrylicController.AddSystemBackdropTarget(this.As<ICompositionSupportsSystemBackdrop>());
+            _acrylicController.SetSystemBackdropConfiguration(_backdropConfig);
+        }
+        else if (MicaController.IsSupported())
+        {
+            _micaFallbackController = new MicaController
+            {
+                Kind = MicaKind.Base
+            };
+            _micaFallbackController.AddSystemBackdropTarget(this.As<ICompositionSupportsSystemBackdrop>());
+            _micaFallbackController.SetSystemBackdropConfiguration(_backdropConfig);
+        }
+    }
+
+    /// <summary>
+    /// 与 Windows 状态栏/任务栏（SystemUsesLightTheme）保持一致的亮暗色规则，实时同步 XAML、DWM 边框与毛玻璃材质主题。
+    /// </summary>
+    public void RefreshSystemTheme()
+    {
+        bool isDark = IsSystemDarkTaskbar();
+        bool changed = isDark != _isSystemDark;
+        _isSystemDark = isDark;
+
+        OuterBorder.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+
+        int useDark = isDark ? 1 : 0;
+        DwmSetWindowAttribute(_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+
+        if (_backdropConfig != null)
+        {
+            _backdropConfig.Theme = isDark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
+        }
+
+        if (_acrylicController != null)
+        {
+            // 调优为贴近 Win11 任务栏 / 快速设置 / Win+P 面板的实时半透明毛玻璃参数
+            if (isDark)
+            {
+                _acrylicController.TintColor = Color.FromArgb(255, 32, 32, 32);
+                _acrylicController.TintOpacity = 0.42f;
+                _acrylicController.LuminosityOpacity = 0.72f;
+                _acrylicController.FallbackColor = Color.FromArgb(255, 32, 32, 32);
+            }
+            else
+            {
+                _acrylicController.TintColor = Color.FromArgb(255, 248, 248, 248);
+                _acrylicController.TintOpacity = 0.38f;
+                _acrylicController.LuminosityOpacity = 0.76f;
+                _acrylicController.FallbackColor = Color.FromArgb(255, 243, 243, 243);
+            }
+        }
+
+        if (changed && _appWindow.IsVisible && (_lastMonitors.Count > 0 || _lastProfiles.Count > 0))
+        {
+            BuildMenuItems(_lastMonitors, _lastProfiles);
+        }
+    }
+
+    private static bool IsSystemDarkTaskbar()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
+            var val = key?.GetValue("SystemUsesLightTheme");
+            return !(val is int i && i == 1);
+        }
+        catch
+        {
+            return Application.Current.RequestedTheme == ApplicationTheme.Dark;
+        }
+    }
+
+    private static Color GetSystemAccentColor(bool isDark)
+    {
+        try
+        {
+            var uiSettings = new UISettings();
+            return uiSettings.GetColorValue(isDark ? UIColorType.AccentLight2 : UIColorType.AccentDark1);
+        }
+        catch
+        {
+            return isDark
+                ? Color.FromArgb(255, 96, 205, 255)
+                : Color.FromArgb(255, 0, 103, 192);
+        }
+    }
+
+    private static Brush GetPrimaryTextBrush(bool isDark) => new SolidColorBrush(
+        isDark ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(228, 0, 0, 0));
+
+    private static Brush GetSecondaryTextBrush(bool isDark) => new SolidColorBrush(
+        isDark ? Color.FromArgb(197, 255, 255, 255) : Color.FromArgb(158, 0, 0, 0));
+
+    private static Brush GetSubtleHoverBrush(bool isDark) => new SolidColorBrush(
+        isDark ? Color.FromArgb(15, 255, 255, 255) : Color.FromArgb(9, 0, 0, 0));
+
+    private static Brush GetSubtlePressedBrush(bool isDark) => new SolidColorBrush(
+        isDark ? Color.FromArgb(10, 255, 255, 255) : Color.FromArgb(6, 0, 0, 0));
+
+    private static Brush GetControlStrokeBrush(bool isDark) => new SolidColorBrush(
+        isDark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(15, 0, 0, 0));
+
+    private void DisposeBackdrop()
+    {
+        _acrylicController?.Dispose();
+        _acrylicController = null;
+        _micaFallbackController?.Dispose();
+        _micaFallbackController = null;
+        _backdropConfig = null;
     }
 
     public void ToggleAtTray()
@@ -171,6 +317,7 @@ public sealed partial class TrayFlyoutWindow : Window
             profiles = [];
         }
 
+        RefreshSystemTheme();
         _lastMonitors = monitors;
         _lastProfiles = profiles;
         BuildMenuItems(monitors, profiles);
@@ -215,6 +362,7 @@ public sealed partial class TrayFlyoutWindow : Window
         SwitcherHintText.Text = $"按住 Win，按 {hotkeyLetter} 切换 · 松开 Win 执行 · Esc 取消";
         SwitcherHintText.Visibility = Visibility.Visible;
 
+        RefreshSystemTheme();
         BuildMenuItems(monitors, profiles);
 
         double dpiScale = monitorDpi > 0 ? monitorDpi / 96.0 : GetDpiScale();
@@ -231,22 +379,23 @@ public sealed partial class TrayFlyoutWindow : Window
 
     private void ShowWithSlideUpAnimation(int targetX, int targetY, int physicalW, int physicalH, double dpiScale, bool activateWindow)
     {
-        StopSlideAnimation();
+        bool wasVisible = _appWindow.IsVisible;
+        int prevY = _isAnimating ? _animationCurrentY : targetY;
+        StopSlideAnimation(resetVisuals: false);
 
-        int slidePx = (int)Math.Round(AnimationSlideDistanceLogical * dpiScale);
-        _animationSlidePx = slidePx;
+        int slidePx = (int)Math.Round(OpenSlideDistanceLogical * dpiScale);
         _animationTargetX = targetX;
         _animationRestY = targetY;
-        _animationStartY = targetY + slidePx;
+        // 若正在关闭途中被重新唤出，从当前位置平滑折返；否则从下方滑出
+        _animationStartY = wasVisible && prevY > targetY ? prevY : targetY + slidePx;
         _animationEndY = targetY;
         _animationCurrentY = _animationStartY;
-        _animationStartOpacity = 0.0;
-        _animationEndOpacity = 1.0;
         _animationDurationMs = OpenAnimationDurationMs;
         _isClosingAnimation = false;
         _onCloseAnimationCompleted = null;
 
-        OuterBorder.Opacity = 0.0;
+        OuterBorder.Opacity = 1.0;
+        _contentSlideTransform.Y = ContentParallaxLogical;
         _appWindow.MoveAndResize(new RectInt32(targetX, _animationStartY, physicalW, physicalH));
         _appWindow.Show();
 
@@ -277,20 +426,15 @@ public sealed partial class TrayFlyoutWindow : Window
 
         int currentY = _isAnimating ? _animationCurrentY : _appWindow.Position.Y;
         int currentX = _isAnimating ? _animationTargetX : _appWindow.Position.X;
-        double currentOpacity = OuterBorder.Opacity;
 
-        double slidePx = _animationSlidePx > 0
-            ? _animationSlidePx
-            : Math.Round(AnimationSlideDistanceLogical * GetDpiScale());
+        double closeSlidePx = Math.Round(CloseSlideDistanceLogical * GetDpiScale());
 
-        StopSlideAnimation(resetOpacity: false);
+        StopSlideAnimation(resetVisuals: false);
 
         _animationTargetX = currentX;
         _animationStartY = currentY;
-        _animationEndY = (_animationRestY != 0 ? _animationRestY : currentY) + (int)Math.Round(slidePx);
+        _animationEndY = (_animationRestY != 0 ? _animationRestY : currentY) + (int)Math.Round(closeSlidePx);
         _animationCurrentY = currentY;
-        _animationStartOpacity = currentOpacity;
-        _animationEndOpacity = 0.0;
         _animationDurationMs = CloseAnimationDurationMs;
         _isClosingAnimation = true;
         _onCloseAnimationCompleted = onCompleted;
@@ -309,25 +453,22 @@ public sealed partial class TrayFlyoutWindow : Window
         double progress = Math.Clamp(elapsedMs / _animationDurationMs, 0.0, 1.0);
 
         double eased;
-        double opacityProgress;
         if (_isClosingAnimation)
         {
-            // Cubic Ease-In：起步轻快、向下收起顺滑
-            eased = progress * progress * progress;
-            opacityProgress = Math.Clamp(elapsedMs / (_animationDurationMs * 0.85), 0.0, 1.0);
+            // Win11 控制中心收起曲线：Fluent Accelerate cubic-bezier(0.4, 0.0, 1.0, 0.4)，全程加速向下收回并在最高速瞬间隐藏，零停顿
+            eased = EvaluateCubicBezier(0.4, 0.0, 1.0, 0.4, progress);
+            _contentSlideTransform.Y = ContentParallaxLogical * 0.5 * eased;
         }
         else
         {
-            // Quartic Ease-Out：起步迅速、落位柔和（仿 Windows 11 原生 Win+P 投影菜单）
-            double inv = 1.0 - progress;
-            eased = 1.0 - inv * inv * inv * inv;
-            opacityProgress = Math.Clamp(elapsedMs / (_animationDurationMs * 0.65), 0.0, 1.0);
+            // Win11 控制中心唤出曲线：Fluent FastOutSlowIn cubic-bezier(0.1, 0.9, 0.2, 1.0)，起步利落、末段丝滑缓停
+            eased = EvaluateCubicBezier(0.1, 0.9, 0.2, 1.0, progress);
+            _contentSlideTransform.Y = ContentParallaxLogical * (1.0 - eased);
         }
 
         int currentY = _animationStartY + (int)Math.Round((_animationEndY - _animationStartY) * eased);
         _animationCurrentY = currentY;
-        SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, currentY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        OuterBorder.Opacity = _animationStartOpacity + (_animationEndOpacity - _animationStartOpacity) * opacityProgress;
+        SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, currentY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
 
         if (progress >= 1.0)
         {
@@ -335,7 +476,7 @@ public sealed partial class TrayFlyoutWindow : Window
             var completedCallback = _onCloseAnimationCompleted;
             int finalY = _animationEndY;
 
-            StopSlideAnimation(resetOpacity: !wasClosing);
+            StopSlideAnimation(resetVisuals: !wasClosing);
 
             if (wasClosing)
             {
@@ -343,13 +484,36 @@ public sealed partial class TrayFlyoutWindow : Window
             }
             else
             {
-                SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, finalY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, finalY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
                 OuterBorder.Opacity = 1.0;
+                _contentSlideTransform.Y = 0;
             }
         }
     }
 
-    private void StopSlideAnimation(bool resetOpacity = true)
+    private static double EvaluateCubicBezier(double x1, double y1, double x2, double y2, double t)
+    {
+        if (t <= 0.0) return 0.0;
+        if (t >= 1.0) return 1.0;
+
+        // 二分法稳定求解 x(u) = t（对于 x1=0.1, x2=0.2 等大斜率 Fluent 曲线绝对收敛无震荡）
+        double lo = 0.0, hi = 1.0, u = t;
+        for (int i = 0; i < 12; i++)
+        {
+            u = 0.5 * (lo + hi);
+            double inv = 1.0 - u;
+            double x = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
+            if (x < t)
+                lo = u;
+            else
+                hi = u;
+        }
+
+        double invU = 1.0 - u;
+        return 3.0 * invU * invU * u * y1 + 3.0 * invU * u * u * y2 + u * u * u;
+    }
+
+    private void StopSlideAnimation(bool resetVisuals = true)
     {
         if (_isAnimating)
         {
@@ -360,9 +524,10 @@ public sealed partial class TrayFlyoutWindow : Window
         _isClosingAnimation = false;
         _onCloseAnimationCompleted = null;
 
-        if (resetOpacity)
+        if (resetVisuals)
         {
             OuterBorder.Opacity = 1.0;
+            _contentSlideTransform.Y = 0;
         }
     }
 
@@ -395,7 +560,7 @@ public sealed partial class TrayFlyoutWindow : Window
             : ScrollBarVisibility.Disabled;
 
         // 直接测量真实 XAML 元素尺寸，确保 1~5 台显示器绝不出现滚动条，超过 5 台固定高度仅列表滚动
-        var available = new Windows.Foundation.Size(FlyoutWidth - 2, double.PositiveInfinity);
+        var available = new Windows.Foundation.Size(FlyoutWidth, double.PositiveInfinity);
         HeaderBorder.Measure(available);
         MonitorsSection.Measure(available);
         ModesContainer.Measure(available);
@@ -404,7 +569,7 @@ public sealed partial class TrayFlyoutWindow : Window
         double monitorListHeight = MonitorsSection.DesiredSize.Height;
         if (needScroll)
         {
-            double avgRowHeight = monitors.Count > 0 ? monitorListHeight / monitors.Count : 58;
+            double avgRowHeight = monitors.Count > 0 ? monitorListHeight / monitors.Count : 56;
             monitorListHeight = avgRowHeight * maxVisibleMonitors + 4;
             MonitorsScrollViewer.MaxHeight = monitorListHeight;
         }
@@ -438,7 +603,7 @@ public sealed partial class TrayFlyoutWindow : Window
             ModesContainer.DesiredSize.Height +
             profilesHeight +
             FooterBorder.DesiredSize.Height +
-            6; // OuterBorder 边框 + DPI 取整余量，避免末行下边框被分割线裁切
+            2; // DPI 取整安全余量
 
         return ((int)Math.Round(FlyoutWidth * dpiScale), (int)Math.Ceiling(logicalHeight * dpiScale));
     }
@@ -449,6 +614,7 @@ public sealed partial class TrayFlyoutWindow : Window
         {
             _appWindow.Hide();
             OuterBorder.Opacity = 1.0;
+            _contentSlideTransform.Y = 0;
         });
     }
 
@@ -503,7 +669,7 @@ public sealed partial class TrayFlyoutWindow : Window
                 Text = "未检测到已连接的显示器",
                 FontSize = 13,
                 Margin = new Thickness(14, 12, 14, 12),
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
+                Foreground = GetSecondaryTextBrush(_isSystemDark)
             });
         }
         else
@@ -688,15 +854,15 @@ public sealed partial class TrayFlyoutWindow : Window
         return true;
     }
 
-    private static FrameworkElement CreateProjectionPairIcon(
+    private FrameworkElement CreateProjectionPairIcon(
         bool leftActive,
         bool rightActive,
         bool isSelected,
         bool isEnabled)
     {
-        var accentBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"];
-        var primaryText = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-        var secondaryText = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+        var accentBrush = new SolidColorBrush(GetSystemAccentColor(_isSystemDark));
+        var primaryText = GetPrimaryTextBrush(_isSystemDark);
+        var secondaryText = GetSecondaryTextBrush(_isSystemDark);
 
         var activeBrush = isSelected ? accentBrush : (isEnabled ? primaryText : secondaryText);
         var fontFamily = new FontFamily("Segoe Fluent Icons");
@@ -734,7 +900,7 @@ public sealed partial class TrayFlyoutWindow : Window
         return pair;
     }
 
-    private static FrameworkElement CreateFlyoutItem(
+    private FrameworkElement CreateFlyoutItem(
         string glyph,
         string title,
         string? subtitle,
@@ -742,9 +908,9 @@ public sealed partial class TrayFlyoutWindow : Window
         bool isEnabled,
         Action onClick)
     {
-        var accentBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"];
-        var primaryText = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-        var secondaryText = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+        var accentBrush = new SolidColorBrush(GetSystemAccentColor(_isSystemDark));
+        var primaryText = GetPrimaryTextBrush(_isSystemDark);
+        var secondaryText = GetSecondaryTextBrush(_isSystemDark);
 
         var icon = new FontIcon
         {
@@ -759,7 +925,7 @@ public sealed partial class TrayFlyoutWindow : Window
         return CreateFlyoutItem(icon, title, subtitle, isSelected, isEnabled, onClick);
     }
 
-    private static FrameworkElement CreateFlyoutItem(
+    private FrameworkElement CreateFlyoutItem(
         FrameworkElement iconElement,
         string title,
         string? subtitle,
@@ -767,39 +933,26 @@ public sealed partial class TrayFlyoutWindow : Window
         bool isEnabled,
         Action onClick)
     {
-        bool isDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
-        var accentBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"];
-        var primaryText = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-        var secondaryText = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
-
-        // 使用不透明 Fluent 色值（避免 WinUI 3 半透明图形叠加 DesktopAcrylicBackdrop 时在部分 GPU/DPI 下产生对角线双倍透明接缝）
+        bool isDark = _isSystemDark;
+        var accentColor = GetSystemAccentColor(isDark);
+        var accentBrush = new SolidColorBrush(accentColor);
+        var primaryText = GetPrimaryTextBrush(isDark);
+        var secondaryText = GetSecondaryTextBrush(isDark);
+        var subtleHoverBg = GetSubtleHoverBrush(isDark);
+        var subtlePressedBg = GetSubtlePressedBrush(isDark);
         var transparentBrush = new SolidColorBrush(Colors.Transparent);
-        var hoverBorderBrush = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 74, 78, 85)
-            : Color.FromArgb(255, 208, 212, 218));
 
-        var unselectedHoverBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 56, 59, 64)
-            : Color.FromArgb(255, 232, 235, 239));
-        var unselectedPressedBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 66, 70, 76)
-            : Color.FromArgb(255, 220, 224, 230));
-
-        var selectedNormalBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 30, 58, 82)
-            : Color.FromArgb(255, 216, 235, 250));
-        var selectedHoverBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 36, 69, 98)
-            : Color.FromArgb(255, 203, 228, 248));
-        var selectedPressedBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 43, 81, 114)
-            : Color.FromArgb(255, 188, 218, 244));
-        var selectedBorder = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 76, 155, 216)
-            : Color.FromArgb(255, 107, 174, 229));
+        // 原生 Windows 11 Mica 菜单项：通透半透明 Fluent 层次，严格跟随任务栏亮暗色与系统主题色
+        var selectedNormalBg = new SolidColorBrush(Color.FromArgb(
+            (byte)(isDark ? 40 : 24), accentColor.R, accentColor.G, accentColor.B));
+        var selectedHoverBg = new SolidColorBrush(Color.FromArgb(
+            (byte)(isDark ? 56 : 36), accentColor.R, accentColor.G, accentColor.B));
+        var selectedPressedBg = new SolidColorBrush(Color.FromArgb(
+            (byte)(isDark ? 30 : 18), accentColor.R, accentColor.G, accentColor.B));
+        var selectedSubtleBorder = GetControlStrokeBrush(isDark);
 
         var rowGrid = new Grid { ColumnSpacing = 12, IsHitTestVisible = false };
-        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -840,7 +993,7 @@ public sealed partial class TrayFlyoutWindow : Window
         var checkIcon = new FontIcon
         {
             Glyph = "\uE73E",
-            FontSize = 13,
+            FontSize = 12.5,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(4, 0, 4, 0),
             Foreground = accentBrush,
@@ -849,23 +1002,23 @@ public sealed partial class TrayFlyoutWindow : Window
         Grid.SetColumn(checkIcon, 2);
         rowGrid.Children.Add(checkIcon);
 
-        // 使用原生 D2D Rectangle 渲染圆角背景与描边（避免 WinUI 3 Border 在半透明背景+圆角+DPI 缩放下出现斜线伪影）
+        // 原生 D2D Rectangle 渲染柔和圆角底色（5px 圆角与 8px 窗口圆角、6px 内边距形成同心圆角）
         var itemBackdrop = new Microsoft.UI.Xaml.Shapes.Rectangle
         {
             Fill = isSelected ? selectedNormalBg : transparentBrush,
-            Stroke = isSelected ? selectedBorder : transparentBrush,
+            Stroke = isSelected ? selectedSubtleBorder : transparentBrush,
             StrokeThickness = 1,
-            RadiusX = 7,
-            RadiusY = 7,
+            RadiusX = 5,
+            RadiusY = 5,
             UseLayoutRounding = true,
             IsHitTestVisible = false
         };
 
-        // 左侧蓝色竖条选中指示器（使用 Rectangle，避免负边距与 Border 圆角裁剪伪影；始终占位仅切 Opacity 防抖动）
+        // 左侧 Win11 原生 3px 主题色胶囊选中指示条（始终占位仅切 Opacity 防抖动）
         var indicator = new Microsoft.UI.Xaml.Shapes.Rectangle
         {
             Width = 3,
-            Height = subtitle != null ? 24 : 20,
+            Height = subtitle != null ? 22 : 16,
             RadiusX = 1.5,
             RadiusY = 1.5,
             Fill = accentBrush,
@@ -880,7 +1033,7 @@ public sealed partial class TrayFlyoutWindow : Window
 
         var container = new Grid
         {
-            Height = subtitle != null ? 56 : 42,
+            Height = subtitle != null ? 54 : 40,
             Background = transparentBrush,
             UseLayoutRounding = true,
             Opacity = isEnabled ? 1.0 : 0.45
@@ -895,29 +1048,23 @@ public sealed partial class TrayFlyoutWindow : Window
             container.PointerEntered += (_, _) =>
             {
                 isHovered = true;
-                itemBackdrop.Fill = isSelected ? selectedHoverBg : unselectedHoverBg;
-                itemBackdrop.Stroke = isSelected ? selectedBorder : hoverBorderBrush;
+                itemBackdrop.Fill = isSelected ? selectedHoverBg : subtleHoverBg;
             };
             container.PointerExited += (_, _) =>
             {
                 isHovered = false;
                 itemBackdrop.Fill = isSelected ? selectedNormalBg : transparentBrush;
-                itemBackdrop.Stroke = isSelected ? selectedBorder : transparentBrush;
             };
             container.PointerPressed += (_, e) =>
             {
-                itemBackdrop.Fill = isSelected ? selectedPressedBg : unselectedPressedBg;
-                itemBackdrop.Stroke = isSelected ? selectedBorder : hoverBorderBrush;
+                itemBackdrop.Fill = isSelected ? selectedPressedBg : subtlePressedBg;
                 e.Handled = true;
             };
             container.PointerReleased += (_, e) =>
             {
                 itemBackdrop.Fill = isSelected
                     ? (isHovered ? selectedHoverBg : selectedNormalBg)
-                    : (isHovered ? unselectedHoverBg : transparentBrush);
-                itemBackdrop.Stroke = isSelected
-                    ? selectedBorder
-                    : (isHovered ? hoverBorderBrush : transparentBrush);
+                    : (isHovered ? subtleHoverBg : transparentBrush);
                 e.Handled = true;
                 onClick();
             };
@@ -931,13 +1078,7 @@ public sealed partial class TrayFlyoutWindow : Window
         if (sender is not Border b)
             return;
 
-        bool isDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
-        b.Background = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 56, 59, 64)
-            : Color.FromArgb(255, 232, 235, 239));
-        b.BorderBrush = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 74, 78, 85)
-            : Color.FromArgb(255, 208, 212, 218));
+        b.Background = GetSubtleHoverBrush(_isSystemDark);
     }
 
     private void FooterBtn_PointerExited(object sender, PointerRoutedEventArgs e)
@@ -946,7 +1087,6 @@ public sealed partial class TrayFlyoutWindow : Window
             return;
 
         b.Background = new SolidColorBrush(Colors.Transparent);
-        b.BorderBrush = new SolidColorBrush(Colors.Transparent);
     }
 
     private void FooterBtn_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -954,10 +1094,7 @@ public sealed partial class TrayFlyoutWindow : Window
         if (sender is not Border b)
             return;
 
-        bool isDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
-        b.Background = new SolidColorBrush(isDark
-            ? Color.FromArgb(255, 66, 70, 76)
-            : Color.FromArgb(255, 220, 224, 230));
+        b.Background = GetSubtlePressedBrush(_isSystemDark);
         e.Handled = true;
     }
 
@@ -1030,6 +1167,7 @@ public sealed partial class TrayFlyoutWindow : Window
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_NOSENDCHANGING = 0x0400;
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);

@@ -178,7 +178,15 @@ public sealed partial class MainWindow : Window
             },
             onThemeChanged: () =>
             {
-                DispatcherQueue.TryEnqueue(() => _trayService?.RefreshThemeIcon());
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _trayService?.RefreshThemeIcon();
+                    _trayFlyoutWindow?.RefreshSystemTheme();
+                    foreach (var overlay in _switcherOverlays)
+                    {
+                        overlay.RefreshSystemTheme();
+                    }
+                });
             });
 
         // 窗口从后台切回前台时，如果当前没有未应用的编辑，也顺便同步一次系统最新状态
@@ -1877,7 +1885,7 @@ public sealed partial class MainWindow : Window
         });
         meta.Children.Add(new TextBlock
         {
-            Text = "版本：V1.3.5   ·   作者：代码农场",
+            Text = "版本：V1.3.6   ·   作者：代码农场",
             FontSize = 12.5,
             Foreground = secondaryBrush
         });
