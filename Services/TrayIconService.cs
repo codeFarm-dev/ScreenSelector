@@ -47,6 +47,7 @@ public sealed class TrayIconService : IDisposable
     private uint _taskbarCreatedMsg;
     private bool _disposed;
     private bool _iconAdded;
+    private long _lastClickTimestamp;
 
     public TrayIconService(
         string darkTaskbarIconPath,
@@ -214,8 +215,17 @@ public sealed class TrayIconService : IDisposable
         if (msg == WM_TRAYICON)
         {
             uint mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (mouseMsg is WM_LBUTTONUP or WM_LBUTTONDBLCLK or WM_RBUTTONUP or WM_CONTEXTMENU)
+            if (mouseMsg is WM_LBUTTONUP or WM_RBUTTONUP or WM_CONTEXTMENU)
             {
+                // 抑制同一次右键点击连发 WM_RBUTTONUP + WM_CONTEXTMENU 导致的重复切换
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (_lastClickTimestamp != 0 &&
+                    System.Diagnostics.Stopwatch.GetElapsedTime(_lastClickTimestamp).TotalMilliseconds < 120)
+                {
+                    return IntPtr.Zero;
+                }
+
+                _lastClickTimestamp = now;
                 _onShowFlyout();
                 return IntPtr.Zero;
             }

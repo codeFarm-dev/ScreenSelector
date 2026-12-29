@@ -55,6 +55,7 @@ public sealed partial class MainWindow : Window
     private DispatcherTimer? _displayRefreshDebounceTimer;
     private readonly List<TrayFlyoutWindow> _switcherOverlays = [];
     private List<DisplayMonitor> _switcherMonitors = [];
+    private List<DisplayProfile> _switcherProfiles = [];
     private int _switcherIndex;
     private bool _switcherOpen;
     private bool _isExiting;
@@ -195,11 +196,14 @@ public sealed partial class MainWindow : Window
     {
         _trayFlyoutWindow = new TrayFlyoutWindow(
             getMonitors: () => _displayService.GetMonitors(),
+            getProfiles: () => DisplayProfilesService.LoadProfiles(),
             onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
             onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
             onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
             onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
+            onApplyProfile: profile => DispatcherQueue.TryEnqueue(() => ApplyProfileFromTray(profile)),
             onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
+            onScreenOff: () => DispatcherQueue.TryEnqueue(TurnOffMonitors),
             onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
 
         string assetsDir = Path.Combine(AppContext.BaseDirectory, "Assets");
@@ -207,7 +211,15 @@ public sealed partial class MainWindow : Window
             darkTaskbarIconPath: Path.Combine(assetsDir, "TrayIconLight.ico"),
             lightTaskbarIconPath: Path.Combine(assetsDir, "TrayIconDark.ico"),
             fallbackIconPath: Path.Combine(assetsDir, "AppIcon.ico"),
-            onShowFlyout: () => DispatcherQueue.TryEnqueue(() => _trayFlyoutWindow?.ShowAtTray()),
+            onShowFlyout: () => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_switcherOpen)
+                {
+                    CloseWinOSwitcher();
+                    return;
+                }
+                _trayFlyoutWindow?.ToggleAtTray();
+            }),
             onShowWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray));
 
         // 注册全局 Win+O 快捷切换器（按住 Win 连按 O 循环选择，松开 Win 自动执行）
@@ -232,6 +244,8 @@ public sealed partial class MainWindow : Window
                 _switcherMonitors = [];
             }
 
+            _switcherProfiles = DisplayProfilesService.LoadProfiles();
+
             if (_switcherMonitors.Count == 0)
             {
                 _winOHotkeyService?.EndSessionSilently();
@@ -242,7 +256,7 @@ public sealed partial class MainWindow : Window
             int enabledCount = _switcherMonitors.Count(m => m.IsEnabled);
             if (enabledCount >= 2)
             {
-                _switcherIndex = _switcherMonitors.Count; // 扩展
+                _switcherIndex = _switcherMonitors.Count + _switcherProfiles.Count; // 扩展
             }
             else
             {
@@ -257,11 +271,14 @@ public sealed partial class MainWindow : Window
             {
                 var overlay = new TrayFlyoutWindow(
                     getMonitors: () => _switcherMonitors,
+                    getProfiles: () => _switcherProfiles,
                     onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
                     onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
                     onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
                     onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
+                    onApplyProfile: profile => DispatcherQueue.TryEnqueue(() => ApplyProfileFromTray(profile)),
                     onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
+                    onScreenOff: () => DispatcherQueue.TryEnqueue(TurnOffMonitors),
                     onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
 
                 overlay.ShowCenteredOnMonitor(
@@ -271,6 +288,7 @@ public sealed partial class MainWindow : Window
                     rect.Bottom,
                     rect.Dpi,
                     _switcherMonitors,
+                    _switcherProfiles,
                     _switcherIndex,
                     hotkeyLetter: _winOHotkeyService?.CurrentLetter ?? "O",
                     onItemClicked: clickedIdx =>
@@ -287,7 +305,7 @@ public sealed partial class MainWindow : Window
         }
 
         // 已打开状态下再次按 O：按顺序向下循环选中（自动跳过不可用项）
-        int totalItems = _switcherMonitors.Count + 3;
+        int totalItems = _switcherMonitors.Count + 3 + _switcherProfiles.Count;
         if (totalItems <= 0)
             return;
 
@@ -309,15 +327,22 @@ public sealed partial class MainWindow : Window
     private bool IsSwitcherItemEnabled(int index)
     {
         int count = _switcherMonitors.Count;
-        if (index < 0 || index >= count + 3)
+        int profileCount = _switcherProfiles.Count;
+        int modeStart = count + profileCount;
+        if (index < 0 || index >= modeStart + 3)
             return false;
         if (index < count)
             return true;
-        if (index == count) // 扩展
+        if (index < modeStart)
+        {
+            var profile = _switcherProfiles[index - count];
+            return profile.Entries.Any(entry => _switcherMonitors.Any(m => m.Key == entry.Key));
+        }
+        if (index == modeStart) // 扩展
             return count >= 2;
-        if (index == count + 1) // 仅第二屏幕
-            return count >= 2;
-        return count >= 1; // 仅主屏幕
+        if (index == modeStart + 1) // 仅第二屏幕
+            return DisplayService.ResolveSecondMonitor(_switcherMonitors) != null;
+        return DisplayService.ResolvePrimaryMonitor(_switcherMonitors) != null; // 仅主屏幕
     }
 
     private void HandleWinOCommitRequested()
@@ -327,25 +352,31 @@ public sealed partial class MainWindow : Window
 
         int chosenIndex = _switcherIndex;
         var monitorsSnapshot = _switcherMonitors;
+        var profilesSnapshot = _switcherProfiles;
         CloseWinOSwitcher();
 
         if (monitorsSnapshot.Count == 0)
             return;
 
         int count = monitorsSnapshot.Count;
+        int modeStart = count + profilesSnapshot.Count;
         if (chosenIndex >= 0 && chosenIndex < count)
         {
             SwitchToOnlyMonitorFromTray(monitorsSnapshot[chosenIndex].Key);
         }
-        else if (chosenIndex == count)
+        else if (chosenIndex >= count && chosenIndex < modeStart)
+        {
+            ApplyProfileFromTray(profilesSnapshot[chosenIndex - count]);
+        }
+        else if (chosenIndex == modeStart)
         {
             SwitchToExtendFromTray();
         }
-        else if (chosenIndex == count + 1)
+        else if (chosenIndex == modeStart + 1)
         {
             SwitchToSecondOnlyFromTray();
         }
-        else if (chosenIndex == count + 2)
+        else if (chosenIndex == modeStart + 2)
         {
             SwitchToPrimaryOnlyFromTray();
         }
@@ -354,14 +385,21 @@ public sealed partial class MainWindow : Window
     private void CloseWinOSwitcher()
     {
         _switcherOpen = false;
-        CloseSwitcherOverlayWindows();
+        CloseSwitcherOverlayWindows(animated: true);
     }
 
-    private void CloseSwitcherOverlayWindows()
+    private void CloseSwitcherOverlayWindows(bool animated = false)
     {
         foreach (var overlay in _switcherOverlays)
         {
-            try { overlay.ForceClose(); } catch { }
+            try
+            {
+                if (animated)
+                    overlay.CloseWithAnimation();
+                else
+                    overlay.ForceClose();
+            }
+            catch { }
         }
         _switcherOverlays.Clear();
     }
@@ -414,6 +452,19 @@ public sealed partial class MainWindow : Window
 
     [System.Runtime.InteropServices.DllImport("shcore.dll", EntryPoint = "GetDpiForMonitor")]
     private static extern int GetDpiForMonitorNative(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private static void TurnOffMonitors()
+    {
+        // 延迟 250ms 后发送物理息屏消息，避免当前点击松开事件立刻将屏幕唤醒
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(250);
+            PostMessage(new IntPtr(0xFFFF /* HWND_BROADCAST */), 0x0112 /* WM_SYSCOMMAND */, new IntPtr(0xF170 /* SC_MONITORPOWER */), new IntPtr(2));
+        });
+    }
 
     private void RestoreOrCenterWindow()
     {
@@ -497,6 +548,9 @@ public sealed partial class MainWindow : Window
             if (target == null)
                 return;
 
+            // 切换前若当前处于扩展模式（>=2 屏），记住此次扩展使用的屏幕选择与相对位置
+            DisplayService.SaveExtendSelectionIfMulti(monitors);
+
             foreach (var mon in monitors)
             {
                 if (mon.Key == targetKey)
@@ -505,8 +559,6 @@ public sealed partial class MainWindow : Window
                     mon.IsPrimary = true;
                     mon.X = 0;
                     mon.Y = 0;
-                    mon.Width = mon.Width > 0 ? mon.Width : mon.PreferredWidth;
-                    mon.Height = mon.Height > 0 ? mon.Height : mon.PreferredHeight;
                 }
                 else
                 {
@@ -543,55 +595,91 @@ public sealed partial class MainWindow : Window
             if (monitors.Count == 0)
                 return;
 
-            var primary = monitors.FirstOrDefault(m => m.IsEnabled && m.IsPrimary)
+            // 优先使用上次扩展模式记住的屏幕选择与相对位置（仅启用已连接的匹配屏幕）
+            var savedExtend = DisplayProfilesService.LoadLastExtend();
+            var matchedEntries = savedExtend?.Entries
+                .Where(e => monitors.Any(m => m.Key == e.Key))
+                .ToList() ?? [];
+
+            List<DisplayMonitor> enabled;
+            DisplayMonitor primary;
+
+            if (matchedEntries.Count >= 2)
+            {
+                var entryByKey = matchedEntries.ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
+                foreach (var mon in monitors)
+                {
+                    if (entryByKey.TryGetValue(mon.Key, out var entry))
+                    {
+                        mon.IsEnabled = true;
+                        mon.X = entry.X;
+                        mon.Y = entry.Y;
+                        mon.IsPrimary = entry.IsPrimary;
+                    }
+                    else
+                    {
+                        mon.IsEnabled = false;
+                        mon.IsPrimary = false;
+                    }
+                }
+
+                enabled = monitors.Where(m => m.IsEnabled).ToList();
+                primary = enabled.FirstOrDefault(m => m.IsPrimary)
+                          ?? enabled.FirstOrDefault()
+                          ?? monitors[0];
+                foreach (var mon in enabled)
+                {
+                    mon.IsPrimary = mon.Key == primary.Key;
+                }
+            }
+            else
+            {
+                // 无扩展记忆（或匹配不足 2 台）时回退为启用全部已连接显示器
+                primary = monitors.FirstOrDefault(m => m.IsEnabled && m.IsPrimary)
                           ?? monitors.FirstOrDefault(m => m.IsEnabled)
                           ?? monitors[0];
 
-            // 先恢复每台显示器上次保存的相对坐标与分辨率
-            int restoredCount = 0;
-            foreach (var mon in monitors)
-            {
-                bool wasEnabled = mon.IsEnabled;
-                bool hasSaved = _displayService.TryRestoreSavedLayout(mon);
-                mon.IsEnabled = true;
-                if (mon.Width <= 0 || mon.Height <= 0)
-                {
-                    mon.Width = mon.PreferredWidth;
-                    mon.Height = mon.PreferredHeight;
-                }
-                if (wasEnabled || hasSaved)
-                {
-                    restoredCount++;
-                }
-                mon.IsPrimary = mon.Key == primary.Key;
-            }
-
-            // 对从未记录过位置的新显示器依次放到最右侧
-            if (restoredCount < monitors.Count)
-            {
-                int nextX = monitors
-                    .Where(m => _displayService.TryRestoreSavedLayout(m.Clone()))
-                    .Select(m => m.X + GetEffectiveWidth(m))
-                    .DefaultIfEmpty(0)
-                    .Max();
+                int restoredCount = 0;
                 foreach (var mon in monitors)
                 {
-                    if (mon.X == 0 && mon.Y == 0 && mon.Key != primary.Key)
+                    bool wasEnabled = mon.IsEnabled;
+                    bool hasSaved = _displayService.TryRestoreSavedPosition(mon);
+                    mon.IsEnabled = true;
+                    if (wasEnabled || hasSaved)
                     {
-                        mon.X = nextX;
-                        mon.Y = primary.Y;
-                        nextX += GetEffectiveWidth(mon);
+                        restoredCount++;
+                    }
+                    mon.IsPrimary = mon.Key == primary.Key;
+                }
+
+                if (restoredCount < monitors.Count)
+                {
+                    int nextX = monitors
+                        .Where(m => _displayService.TryRestoreSavedPosition(m.Clone()))
+                        .Select(m => m.X + GetEffectiveWidth(m))
+                        .DefaultIfEmpty(0)
+                        .Max();
+                    foreach (var mon in monitors)
+                    {
+                        if (mon.X == 0 && mon.Y == 0 && mon.Key != primary.Key)
+                        {
+                            mon.X = nextX;
+                            mon.Y = primary.Y;
+                            nextX += GetEffectiveWidth(mon);
+                        }
                     }
                 }
+
+                enabled = monitors.Where(m => m.IsEnabled).ToList();
             }
 
-            // 仅在不相邻时才自动贴合，已相邻则原样保留相对位置
-            DisplayService.EnsureAdjacentLayout(monitors);
+            // 仅在不相邻时才自动贴合，已相邻则原样保留相对位置（绝不改动分辨率/刷新率/缩放）
+            DisplayService.EnsureAdjacentLayout(enabled);
 
             // 归一化主显示器到 (0, 0)
             int dx = primary.X;
             int dy = primary.Y;
-            foreach (var mon in monitors)
+            foreach (var mon in enabled)
             {
                 mon.X -= dx;
                 mon.Y -= dy;
@@ -607,7 +695,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                ShowInfo("已切换为扩展模式", $"已启用全部 {monitors.Count} 台显示器。", InfoBarSeverity.Success);
+                ShowInfo("已切换为扩展模式", $"已启用 {enabled.Count} 台显示器。", InfoBarSeverity.Success);
             }
         }
         catch (Exception ex)
@@ -617,11 +705,86 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ApplyProfileFromTray(DisplayProfile profile)
+    {
+        try
+        {
+            var monitors = _displayService.GetMonitors();
+            if (monitors.Count == 0)
+                return;
+
+            // 若当前处于扩展模式且即将切换到单屏配置，先记住当前扩展选择
+            DisplayService.SaveExtendSelectionIfMulti(monitors);
+
+            var entryByKey = profile.Entries.ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
+            var matched = monitors.Where(m => entryByKey.ContainsKey(m.Key)).ToList();
+            if (matched.Count == 0)
+            {
+                ShowFromTray();
+                ShowInfo("应用配置失败", $"配置「{profile.Name}」中的显示器当前未连接。", InfoBarSeverity.Warning);
+                return;
+            }
+
+            foreach (var mon in monitors)
+            {
+                if (entryByKey.TryGetValue(mon.Key, out var entry))
+                {
+                    mon.IsEnabled = true;
+                    mon.X = entry.X;
+                    mon.Y = entry.Y;
+                    mon.IsPrimary = entry.IsPrimary;
+                }
+                else
+                {
+                    mon.IsEnabled = false;
+                    mon.IsPrimary = false;
+                }
+            }
+
+            var primary = matched.FirstOrDefault(m => m.IsPrimary) ?? matched[0];
+            foreach (var mon in matched)
+            {
+                mon.IsPrimary = mon.Key == primary.Key;
+            }
+
+            if (matched.Count >= 2)
+            {
+                DisplayService.EnsureAdjacentLayout(matched);
+            }
+
+            int dx = primary.X;
+            int dy = primary.Y;
+            foreach (var mon in matched)
+            {
+                mon.X -= dx;
+                mon.Y -= dy;
+            }
+
+            var (success, message) = _displayService.ApplyConfiguration(monitors);
+            LoadDisplays(preserveSelection: true);
+
+            if (!success)
+            {
+                ShowFromTray();
+                ShowInfo("应用配置失败", message, InfoBarSeverity.Error);
+            }
+            else
+            {
+                ShowInfo("已应用配置", $"已切换至配置：{profile.Name}", InfoBarSeverity.Success);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowFromTray();
+            ShowInfo("应用配置失败", ex.Message, InfoBarSeverity.Error);
+        }
+    }
+
     private void SwitchToSecondOnlyFromTray()
     {
         var monitors = _displayService.GetMonitors();
-        var second = monitors.FirstOrDefault(m => m.DisplayNumber == 2)
-                     ?? (monitors.Count > 1 ? monitors[1] : null);
+        var primary = DisplayService.ResolvePrimaryMonitor(monitors);
+        var second = DisplayService.ResolveSecondMonitor(monitors, primary);
         if (second != null)
         {
             SwitchToOnlyMonitorFromTray(second.Key);
@@ -631,8 +794,7 @@ public sealed partial class MainWindow : Window
     private void SwitchToPrimaryOnlyFromTray()
     {
         var monitors = _displayService.GetMonitors();
-        var primary = monitors.FirstOrDefault(m => m.IsEnabled && m.IsPrimary)
-                      ?? monitors.FirstOrDefault();
+        var primary = DisplayService.ResolvePrimaryMonitor(monitors);
         if (primary != null)
         {
             SwitchToOnlyMonitorFromTray(primary.Key);
@@ -644,7 +806,8 @@ public sealed partial class MainWindow : Window
         SaveCurrentWindowState();
         _isExiting = true;
         CloseIdentifyWindows();
-        CloseWinOSwitcher();
+        _switcherOpen = false;
+        CloseSwitcherOverlayWindows(animated: false);
         _winOHotkeyService?.Dispose();
         _winOHotkeyService = null;
         _displayRefreshDebounceTimer?.Stop();
@@ -684,8 +847,232 @@ public sealed partial class MainWindow : Window
     private void RenderAll()
     {
         RenderCanvas();
+        RenderSavedProfiles();
         RenderMonitorList();
         UpdateActionButtons();
+    }
+
+    private void RenderSavedProfiles()
+    {
+        var profiles = DisplayProfilesService.LoadProfiles();
+        SavedProfilesPanel.Children.Clear();
+        SavedProfilesContainer.Visibility = profiles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (profiles.Count == 0)
+            return;
+
+        var cardBrush = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"];
+        var strokeBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"];
+        var secondaryText = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+
+        foreach (var profile in profiles)
+        {
+            var captured = profile;
+            string tooltip = string.Join("、", profile.Entries.Select(e => e.FriendlyName));
+            if (string.IsNullOrWhiteSpace(tooltip))
+            {
+                tooltip = $"{profile.Entries.Count} 台屏幕";
+            }
+
+            var chipBorder = new Border
+            {
+                Background = cardBrush,
+                BorderBrush = strokeBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(4, 2, 4, 2)
+            };
+
+            var chipContent = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var applyBtn = new Button
+            {
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(6, 3, 4, 3),
+                MinWidth = 0,
+                MinHeight = 0,
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Children =
+                    {
+                        new FontIcon
+                        {
+                            FontFamily = new FontFamily("Segoe Fluent Icons"),
+                            Glyph = "\uE74E",
+                            FontSize = 12,
+                            Foreground = secondaryText
+                        },
+                        new TextBlock
+                        {
+                            Text = profile.Name,
+                            FontSize = 12.5,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                    }
+                }
+            };
+            ToolTipService.SetToolTip(applyBtn, $"点击载入配置（{tooltip}），确认后点击「应用」生效");
+            applyBtn.Click += (_, _) => LoadProfileIntoWorking(captured);
+            chipContent.Children.Add(applyBtn);
+
+            var deleteBtn = new Button
+            {
+                Content = new FontIcon
+                {
+                    FontFamily = new FontFamily("Segoe Fluent Icons"),
+                    Glyph = "\uE711",
+                    FontSize = 9.5,
+                    Foreground = secondaryText
+                },
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(5, 4, 5, 4),
+                MinWidth = 0,
+                MinHeight = 0,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ToolTipService.SetToolTip(deleteBtn, "删除此配置");
+            deleteBtn.Click += (_, _) =>
+            {
+                DisplayProfilesService.DeleteProfile(captured.Id);
+                RenderSavedProfiles();
+                ShowInfo("已删除配置", $"已移除配置「{captured.Name}」。", InfoBarSeverity.Informational);
+            };
+            chipContent.Children.Add(deleteBtn);
+
+            chipBorder.Child = chipContent;
+            SavedProfilesPanel.Children.Add(chipBorder);
+        }
+    }
+
+    private void LoadProfileIntoWorking(DisplayProfile profile)
+    {
+        var entryByKey = profile.Entries.ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
+        var matched = _workingMonitors.Where(m => entryByKey.ContainsKey(m.Key)).ToList();
+        if (matched.Count == 0)
+        {
+            ShowInfo("无法载入配置", $"配置「{profile.Name}」中的显示器当前未连接。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        foreach (var mon in _workingMonitors)
+        {
+            if (entryByKey.TryGetValue(mon.Key, out var entry))
+            {
+                mon.IsEnabled = true;
+                mon.X = entry.X;
+                mon.Y = entry.Y;
+                mon.IsPrimary = entry.IsPrimary;
+            }
+            else
+            {
+                mon.IsEnabled = false;
+                mon.IsPrimary = false;
+            }
+        }
+
+        var primary = matched.FirstOrDefault(m => m.IsPrimary) ?? matched[0];
+        foreach (var mon in matched)
+        {
+            mon.IsPrimary = mon.Key == primary.Key;
+        }
+
+        if (matched.Count >= 2)
+        {
+            DisplayService.EnsureAdjacentLayout(matched);
+        }
+        NormalizePrimaryOrigin();
+
+        _selectedKey = primary.Key;
+        SetDirty(true);
+        RenderAll();
+        ShowInfo("已载入配置", $"已载入「{profile.Name}」，点击「应用」生效（不修改分辨率、刷新率与缩放）。", InfoBarSeverity.Informational);
+    }
+
+    private async void SaveProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        var enabled = _workingMonitors.Where(m => m.IsEnabled).ToList();
+        if (enabled.Count == 0)
+        {
+            ShowInfo("无法保存配置", "至少需要启用一台显示器。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        string defaultName = enabled.Count == 1
+            ? $"仅 {enabled[0].DisplayNumber} 号屏"
+            : $"{enabled.Count} 屏扩展";
+
+        var nameBox = new TextBox
+        {
+            PlaceholderText = "例如：办公双屏、游戏单屏",
+            Text = defaultName,
+            MaxLength = 40
+        };
+        nameBox.SelectAll();
+
+        var errorText = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Colors.IndianRed),
+            FontSize = 12,
+            Visibility = Visibility.Collapsed
+        };
+
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "将保存当前启用的显示器选择、主屏与相对位置（不保存分辨率、刷新率与缩放）。",
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
+        });
+        panel.Children.Add(nameBox);
+        panel.Children.Add(errorText);
+
+        var dialog = new ContentDialog
+        {
+            Title = "保存当前屏幕配置",
+            Content = panel,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot
+        };
+
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (string.IsNullOrWhiteSpace(nameBox.Text))
+            {
+                errorText.Text = "请输入配置名称。";
+                errorText.Visibility = Visibility.Visible;
+                args.Cancel = true;
+            }
+        };
+
+        _isDialogOpen = true;
+        try
+        {
+            var result = await dialog.ShowAsync();
+            if (result != ContentDialogResult.Primary)
+                return;
+
+            string profileName = nameBox.Text.Trim();
+            var entries = DisplayService.BuildNormalizedEntries(_workingMonitors);
+            DisplayProfilesService.AddProfile(profileName, entries);
+            RenderSavedProfiles();
+            ShowInfo("配置已保存", $"已保存「{profileName}」，现在可在托盘菜单和快捷菜单中直接选择。", InfoBarSeverity.Success);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
     }
 
     private void SetDirty(bool dirty)
@@ -1490,7 +1877,7 @@ public sealed partial class MainWindow : Window
         });
         meta.Children.Add(new TextBlock
         {
-            Text = "版本：V1.2.0   ·   作者：代码农场",
+            Text = "版本：V1.3.5   ·   作者：代码农场",
             FontSize = 12.5,
             Foreground = secondaryBrush
         });
@@ -1611,7 +1998,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var (success, message) = _displayService.ApplyConfiguration(_workingMonitors);
+        var (success, message) = _displayService.ApplyConfiguration(_workingMonitors, saveModeMemory: false);
         if (!success)
         {
             ShowInfo("应用失败", message, InfoBarSeverity.Error);
@@ -1628,6 +2015,8 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            DisplayService.SaveExtendSelectionIfMulti(_workingMonitors);
+            DisplayService.SaveSecondOnlySelectionIfSingleExternal(_workingMonitors);
             ShowInfo("已保留新设置", "显示器配置已更新并保存。", InfoBarSeverity.Success);
         }
 

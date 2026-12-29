@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>版本：</strong>V1.2.0 &nbsp;|&nbsp; <strong>作者：</strong>代码农场 &nbsp;|&nbsp; <strong>系统：</strong>Windows 10 / 11 (x64)
+  <strong>版本：</strong>V1.3.5 &nbsp;|&nbsp; <strong>作者：</strong>代码农场 &nbsp;|&nbsp; <strong>系统：</strong>Windows 10 / 11 (x64)
 </p>
 
 ---
@@ -95,13 +95,13 @@ dotnet publish ScreenSelector.csproj -c Release -p:Platform=x64 -r win-x64 --sel
 ```powershell
 ISCC.exe installer\ScreenSelector.iss
 ```
-产物输出位置：`publish\ScreenSelector-Setup-V1.2.0.exe`
+产物输出位置：`publish\ScreenSelector-Setup-V1.3.5.exe`
 
 ---
 
 ## 📦 安装与卸载
 
-1. 运行 `ScreenSelector-Setup-V1.2.0.exe`，默认免管理员权限安装至 `%LOCALAPPDATA%\Programs\ScreenSelector`。
+1. 运行 `ScreenSelector-Setup-V1.3.5.exe`，默认免管理员权限安装至 `%LOCALAPPDATA%\Programs\ScreenSelector`。
 2. 可按需勾选「创建桌面快捷方式」与「开机自动启动（静默驻留系统托盘）」。
 3. 配置文件保存位置：`%LOCALAPPDATA%\ScreenSelector\display_prefs.json`。
 4. 卸载时会自动结束运行中的托盘进程并清理自启动注册表项。
@@ -110,4 +110,4 @@ ISCC.exe installer\ScreenSelector.iss
 
 ## 👤 作者
 
-**代码农场** · V1.2.0
+**代码农场** · V1.3.5

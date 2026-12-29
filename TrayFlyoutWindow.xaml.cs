@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -6,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using ScreenSelector.Models;
+using ScreenSelector.Services;
 using Windows.Graphics;
 using Windows.UI;
 using WinRT.Interop;
@@ -24,37 +26,69 @@ public sealed partial class TrayFlyoutWindow : Window
     private readonly AppWindow _appWindow;
     private readonly IntPtr _hwnd;
     private readonly Func<List<DisplayMonitor>> _getMonitors;
+    private readonly Func<List<DisplayProfile>> _getProfiles;
     private readonly Action<string> _onSelectOnlyMonitor;
     private readonly Action _onExtend;
     private readonly Action _onSecondOnly;
     private readonly Action _onPrimaryOnly;
+    private readonly Action<DisplayProfile> _onApplyProfile;
     private readonly Action _onShowMainWindow;
+    private readonly Action _onScreenOff;
     private readonly Action _onExit;
 
     private bool _allowClose;
     private bool _isShowing;
     private bool _isSwitcherMode;
     private List<DisplayMonitor> _lastMonitors = [];
+    private List<DisplayProfile> _lastProfiles = [];
     private int _highlightedIndex = -1;
     private Action<int>? _onSwitcherItemClicked;
 
+    // 弹出/关闭滑入滑出动画状态（仿 Win+P 投影菜单从下往上滑入、从上往下滑出）
+    private bool _isAnimating;
+    private bool _isClosingAnimation;
+    private long _animationStartTimestamp;
+    private double _animationDurationMs;
+    private int _animationTargetX;
+    private int _animationRestY;
+    private int _animationStartY;
+    private int _animationEndY;
+    private int _animationCurrentY;
+    private double _animationStartOpacity;
+    private double _animationEndOpacity;
+    private double _animationSlidePx;
+    private Action? _onCloseAnimationCompleted;
+    private const double OpenAnimationDurationMs = 220.0;
+    private const double CloseAnimationDurationMs = 170.0;
+    private const double AnimationSlideDistanceLogical = 48.0;
+
+    // 失焦自动隐藏防抖时间戳，避免点击托盘图标时“先失焦隐藏、再立刻重新弹出”
+    private long _lastDeactivatedHideTimestamp;
+    private const double DeactivationSuppressMs = 250.0;
+
     public TrayFlyoutWindow(
         Func<List<DisplayMonitor>> getMonitors,
+        Func<List<DisplayProfile>> getProfiles,
         Action<string> onSelectOnlyMonitor,
         Action onExtend,
         Action onSecondOnly,
         Action onPrimaryOnly,
+        Action<DisplayProfile> onApplyProfile,
         Action onShowMainWindow,
+        Action onScreenOff,
         Action onExit)
     {
         InitializeComponent();
 
         _getMonitors = getMonitors;
+        _getProfiles = getProfiles;
         _onSelectOnlyMonitor = onSelectOnlyMonitor;
         _onExtend = onExtend;
         _onSecondOnly = onSecondOnly;
         _onPrimaryOnly = onPrimaryOnly;
+        _onApplyProfile = onApplyProfile;
         _onShowMainWindow = onShowMainWindow;
+        _onScreenOff = onScreenOff;
         _onExit = onExit;
 
         _hwnd = WindowNative.GetWindowHandle(this);
@@ -87,11 +121,33 @@ public sealed partial class TrayFlyoutWindow : Window
         Activated += TrayFlyoutWindow_Activated;
     }
 
+    public void ToggleAtTray()
+    {
+        if (_appWindow.IsVisible && !_isClosingAnimation)
+        {
+            HideFlyout();
+            return;
+        }
+
+        if (_lastDeactivatedHideTimestamp != 0)
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(_lastDeactivatedHideTimestamp).TotalMilliseconds;
+            _lastDeactivatedHideTimestamp = 0;
+            if (elapsedMs < DeactivationSuppressMs)
+            {
+                return;
+            }
+        }
+
+        ShowAtTray();
+    }
+
     public void ShowAtTray()
     {
         _isSwitcherMode = false;
         _highlightedIndex = -1;
         _onSwitcherItemClicked = null;
+        _lastDeactivatedHideTimestamp = 0;
         FooterButtonsGrid.Visibility = Visibility.Visible;
         SwitcherHintText.Visibility = Visibility.Collapsed;
 
@@ -105,29 +161,37 @@ public sealed partial class TrayFlyoutWindow : Window
             monitors = [];
         }
 
-        _lastMonitors = monitors;
-        BuildMenuItems(monitors);
+        List<DisplayProfile> profiles;
+        try
+        {
+            profiles = _getProfiles();
+        }
+        catch
+        {
+            profiles = [];
+        }
 
-        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, GetDpiScale());
+        _lastMonitors = monitors;
+        _lastProfiles = profiles;
+        BuildMenuItems(monitors, profiles);
+
+        double dpiScale = GetDpiScale();
+        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, profiles, dpiScale);
 
         GetCursorPos(out var pt);
         var workArea = GetWorkAreaAtPoint(pt);
 
-        double dpiScale = GetDpiScale();
         int margin = (int)Math.Round(10 * dpiScale);
         int x = Math.Clamp(pt.X - physicalW / 2, workArea.Left + margin, Math.Max(workArea.Left + margin, workArea.Right - physicalW - margin));
         int y = Math.Clamp(pt.Y - physicalH - margin, workArea.Top + margin, Math.Max(workArea.Top + margin, workArea.Bottom - physicalH - margin));
 
         _isShowing = true;
-        _appWindow.MoveAndResize(new RectInt32(x, y, physicalW, physicalH));
-        _appWindow.Show();
-        Activate();
-        SetForegroundWindow(_hwnd);
+        ShowWithSlideUpAnimation(x, y, physicalW, physicalH, dpiScale, activateWindow: true);
         _isShowing = false;
     }
 
     /// <summary>
-    /// Win+O 快捷切换模式：在指定显示器的工作区居中显示面板，并高亮指定索引项。
+    /// Win+O 快捷切换模式：在指定显示器的工作区右下角显示面板，并高亮指定索引项。
     /// </summary>
     public void ShowCenteredOnMonitor(
         int workLeft,
@@ -136,6 +200,7 @@ public sealed partial class TrayFlyoutWindow : Window
         int workBottom,
         uint monitorDpi,
         List<DisplayMonitor> monitors,
+        List<DisplayProfile> profiles,
         int highlightedIndex,
         string hotkeyLetter = "O",
         Action<int>? onItemClicked = null)
@@ -144,24 +209,161 @@ public sealed partial class TrayFlyoutWindow : Window
         _highlightedIndex = highlightedIndex;
         _onSwitcherItemClicked = onItemClicked;
         _lastMonitors = monitors;
+        _lastProfiles = profiles;
 
         FooterButtonsGrid.Visibility = Visibility.Collapsed;
         SwitcherHintText.Text = $"按住 Win，按 {hotkeyLetter} 切换 · 松开 Win 执行 · Esc 取消";
         SwitcherHintText.Visibility = Visibility.Visible;
 
-        BuildMenuItems(monitors);
+        BuildMenuItems(monitors, profiles);
 
         double dpiScale = monitorDpi > 0 ? monitorDpi / 96.0 : GetDpiScale();
-        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, dpiScale);
+        var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, profiles, dpiScale);
 
         int margin = (int)Math.Round(12 * dpiScale);
         int x = Math.Max(workLeft + margin, workRight - physicalW - margin);
         int y = Math.Max(workTop + margin, workBottom - physicalH - margin);
 
         _isShowing = true;
-        _appWindow.MoveAndResize(new RectInt32(x, y, physicalW, physicalH));
-        _appWindow.Show();
+        ShowWithSlideUpAnimation(x, y, physicalW, physicalH, dpiScale, activateWindow: false);
         _isShowing = false;
+    }
+
+    private void ShowWithSlideUpAnimation(int targetX, int targetY, int physicalW, int physicalH, double dpiScale, bool activateWindow)
+    {
+        StopSlideAnimation();
+
+        int slidePx = (int)Math.Round(AnimationSlideDistanceLogical * dpiScale);
+        _animationSlidePx = slidePx;
+        _animationTargetX = targetX;
+        _animationRestY = targetY;
+        _animationStartY = targetY + slidePx;
+        _animationEndY = targetY;
+        _animationCurrentY = _animationStartY;
+        _animationStartOpacity = 0.0;
+        _animationEndOpacity = 1.0;
+        _animationDurationMs = OpenAnimationDurationMs;
+        _isClosingAnimation = false;
+        _onCloseAnimationCompleted = null;
+
+        OuterBorder.Opacity = 0.0;
+        _appWindow.MoveAndResize(new RectInt32(targetX, _animationStartY, physicalW, physicalH));
+        _appWindow.Show();
+
+        if (activateWindow)
+        {
+            Activate();
+            SetForegroundWindow(_hwnd);
+        }
+
+        _animationStartTimestamp = Stopwatch.GetTimestamp();
+        _isAnimating = true;
+        CompositionTarget.Rendering += OnAnimationFrame;
+    }
+
+    private void StartSlideDownAnimation(Action onCompleted)
+    {
+        if (!_appWindow.IsVisible)
+        {
+            onCompleted();
+            return;
+        }
+
+        if (_isClosingAnimation)
+        {
+            _onCloseAnimationCompleted = onCompleted;
+            return;
+        }
+
+        int currentY = _isAnimating ? _animationCurrentY : _appWindow.Position.Y;
+        int currentX = _isAnimating ? _animationTargetX : _appWindow.Position.X;
+        double currentOpacity = OuterBorder.Opacity;
+
+        double slidePx = _animationSlidePx > 0
+            ? _animationSlidePx
+            : Math.Round(AnimationSlideDistanceLogical * GetDpiScale());
+
+        StopSlideAnimation(resetOpacity: false);
+
+        _animationTargetX = currentX;
+        _animationStartY = currentY;
+        _animationEndY = (_animationRestY != 0 ? _animationRestY : currentY) + (int)Math.Round(slidePx);
+        _animationCurrentY = currentY;
+        _animationStartOpacity = currentOpacity;
+        _animationEndOpacity = 0.0;
+        _animationDurationMs = CloseAnimationDurationMs;
+        _isClosingAnimation = true;
+        _onCloseAnimationCompleted = onCompleted;
+
+        _animationStartTimestamp = Stopwatch.GetTimestamp();
+        _isAnimating = true;
+        CompositionTarget.Rendering += OnAnimationFrame;
+    }
+
+    private void OnAnimationFrame(object? sender, object e)
+    {
+        if (!_isAnimating)
+            return;
+
+        double elapsedMs = Stopwatch.GetElapsedTime(_animationStartTimestamp).TotalMilliseconds;
+        double progress = Math.Clamp(elapsedMs / _animationDurationMs, 0.0, 1.0);
+
+        double eased;
+        double opacityProgress;
+        if (_isClosingAnimation)
+        {
+            // Cubic Ease-In：起步轻快、向下收起顺滑
+            eased = progress * progress * progress;
+            opacityProgress = Math.Clamp(elapsedMs / (_animationDurationMs * 0.85), 0.0, 1.0);
+        }
+        else
+        {
+            // Quartic Ease-Out：起步迅速、落位柔和（仿 Windows 11 原生 Win+P 投影菜单）
+            double inv = 1.0 - progress;
+            eased = 1.0 - inv * inv * inv * inv;
+            opacityProgress = Math.Clamp(elapsedMs / (_animationDurationMs * 0.65), 0.0, 1.0);
+        }
+
+        int currentY = _animationStartY + (int)Math.Round((_animationEndY - _animationStartY) * eased);
+        _animationCurrentY = currentY;
+        SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, currentY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        OuterBorder.Opacity = _animationStartOpacity + (_animationEndOpacity - _animationStartOpacity) * opacityProgress;
+
+        if (progress >= 1.0)
+        {
+            bool wasClosing = _isClosingAnimation;
+            var completedCallback = _onCloseAnimationCompleted;
+            int finalY = _animationEndY;
+
+            StopSlideAnimation(resetOpacity: !wasClosing);
+
+            if (wasClosing)
+            {
+                completedCallback?.Invoke();
+            }
+            else
+            {
+                SetWindowPos(_hwnd, IntPtr.Zero, _animationTargetX, finalY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                OuterBorder.Opacity = 1.0;
+            }
+        }
+    }
+
+    private void StopSlideAnimation(bool resetOpacity = true)
+    {
+        if (_isAnimating)
+        {
+            _isAnimating = false;
+            CompositionTarget.Rendering -= OnAnimationFrame;
+        }
+
+        _isClosingAnimation = false;
+        _onCloseAnimationCompleted = null;
+
+        if (resetOpacity)
+        {
+            OuterBorder.Opacity = 1.0;
+        }
     }
 
     public void UpdateHighlightedIndex(int highlightedIndex)
@@ -170,14 +372,25 @@ public sealed partial class TrayFlyoutWindow : Window
             return;
 
         _highlightedIndex = highlightedIndex;
-        BuildMenuItems(_lastMonitors);
+        BuildMenuItems(_lastMonitors, _lastProfiles);
     }
 
-    private (int PhysicalW, int PhysicalH) MeasureFlyoutPhysicalSize(List<DisplayMonitor> monitors, double dpiScale)
+    private (int PhysicalW, int PhysicalH) MeasureFlyoutPhysicalSize(
+        List<DisplayMonitor> monitors,
+        List<DisplayProfile> profiles,
+        double dpiScale)
     {
         const int maxVisibleMonitors = 5;
         bool needScroll = monitors.Count > maxVisibleMonitors;
         MonitorsScrollViewer.VerticalScrollBarVisibility = needScroll
+            ? ScrollBarVisibility.Auto
+            : ScrollBarVisibility.Disabled;
+
+        const int maxVisibleProfiles = 5;
+        bool hasProfiles = profiles.Count > 0;
+        bool needProfileScroll = profiles.Count > maxVisibleProfiles;
+        ProfilesContainer.Visibility = hasProfiles ? Visibility.Visible : Visibility.Collapsed;
+        ProfilesScrollViewer.VerticalScrollBarVisibility = needProfileScroll
             ? ScrollBarVisibility.Auto
             : ScrollBarVisibility.Disabled;
 
@@ -200,10 +413,30 @@ public sealed partial class TrayFlyoutWindow : Window
             MonitorsScrollViewer.MaxHeight = double.PositiveInfinity;
         }
 
+        double profilesHeight = 0;
+        if (hasProfiles)
+        {
+            ProfilesSection.Measure(available);
+            double rawListH = ProfilesSection.DesiredSize.Height;
+            if (needProfileScroll)
+            {
+                double avgProfileH = profiles.Count > 0 ? rawListH / profiles.Count : 56;
+                ProfilesScrollViewer.MaxHeight = avgProfileH * maxVisibleProfiles + 4;
+            }
+            else
+            {
+                ProfilesScrollViewer.MaxHeight = double.PositiveInfinity;
+            }
+
+            ProfilesContainer.Measure(available);
+            profilesHeight = ProfilesContainer.DesiredSize.Height;
+        }
+
         double logicalHeight =
             HeaderBorder.DesiredSize.Height +
             monitorListHeight +
             ModesContainer.DesiredSize.Height +
+            profilesHeight +
             FooterBorder.DesiredSize.Height +
             6; // OuterBorder 边框 + DPI 取整余量，避免末行下边框被分割线裁切
 
@@ -212,11 +445,21 @@ public sealed partial class TrayFlyoutWindow : Window
 
     public void HideFlyout()
     {
-        _appWindow.Hide();
+        StartSlideDownAnimation(() =>
+        {
+            _appWindow.Hide();
+            OuterBorder.Opacity = 1.0;
+        });
+    }
+
+    public void CloseWithAnimation()
+    {
+        StartSlideDownAnimation(ForceClose);
     }
 
     public void ForceClose()
     {
+        StopSlideAnimation();
         _allowClose = true;
         Close();
     }
@@ -225,7 +468,11 @@ public sealed partial class TrayFlyoutWindow : Window
     {
         if (!_isSwitcherMode && !_isShowing && args.WindowActivationState == WindowActivationState.Deactivated)
         {
-            HideFlyout();
+            if (_appWindow.IsVisible && !_isClosingAnimation)
+            {
+                _lastDeactivatedHideTimestamp = Stopwatch.GetTimestamp();
+                HideFlyout();
+            }
         }
     }
 
@@ -238,15 +485,15 @@ public sealed partial class TrayFlyoutWindow : Window
         }
     }
 
-    private void BuildMenuItems(List<DisplayMonitor> monitors)
+    private void BuildMenuItems(List<DisplayMonitor> monitors, List<DisplayProfile> profiles)
     {
         MonitorsSection.Children.Clear();
         ModesSection.Children.Clear();
+        ProfilesSection.Children.Clear();
 
         int enabledCount = monitors.Count(m => m.IsEnabled);
-        var primaryMon = monitors.FirstOrDefault(m => m.IsEnabled && m.IsPrimary) ?? monitors.FirstOrDefault();
-        var secondMon = monitors.FirstOrDefault(m => m.DisplayNumber == 2)
-                        ?? (monitors.Count > 1 ? monitors[1] : null);
+        var primaryMon = DisplayService.ResolvePrimaryMonitor(monitors);
+        var secondMon = DisplayService.ResolveSecondMonitor(monitors, primaryMon);
 
         // 上侧：所有已连接显示器列表
         if (monitors.Count == 0)
@@ -290,14 +537,48 @@ public sealed partial class TrayFlyoutWindow : Window
             }
         }
 
+        // 中间：已保存的自定义配置（位于单屏列表与扩展/仅第二屏/仅主屏之间）
+        ProfilesContainer.Visibility = profiles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var activeMonitors = monitors.Where(m => m.IsEnabled).ToList();
+        var activeKeySet = activeMonitors.Select(m => m.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        int profileStartIndex = monitors.Count;
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            var profile = profiles[i];
+            int itemIndex = profileStartIndex + i;
+            bool isMatch = IsProfileCurrentlyActive(profile, activeMonitors, activeKeySet);
+            bool hasConnectedMatch = profile.Entries.Any(entry => monitors.Any(m => m.Key == entry.Key));
+            bool isSelected = _isSwitcherMode ? (_highlightedIndex == itemIndex) : isMatch;
+            string subtitle = $"{profile.Entries.Count} 台屏幕" + (isMatch ? " · 当前使用" : "");
+
+            var capturedProfile = profile;
+            ProfilesSection.Children.Add(CreateFlyoutItem(
+                glyph: "\uE74E",
+                title: profile.Name,
+                subtitle: subtitle,
+                isSelected: isSelected,
+                isEnabled: hasConnectedMatch,
+                onClick: () =>
+                {
+                    if (_isSwitcherMode && _onSwitcherItemClicked != null)
+                    {
+                        _onSwitcherItemClicked(itemIndex);
+                        return;
+                    }
+                    HideFlyout();
+                    _onApplyProfile(capturedProfile);
+                }));
+        }
+
         // 下侧：扩展、仅第二屏幕、仅主屏幕（使用 Segoe Fluent Icons 仿 Win11 系统投影菜单双屏图标）
         bool isExtend = enabledCount >= 2;
-        bool isOnlySecond = enabledCount == 1 && secondMon != null && secondMon.IsEnabled;
         bool isOnlyPrimary = enabledCount == 1 && primaryMon != null && primaryMon.IsEnabled;
+        bool isOnlySecond = enabledCount == 1 && !isOnlyPrimary && secondMon != null && secondMon.IsEnabled;
 
-        int extendIndex = monitors.Count;
-        int secondIndex = monitors.Count + 1;
-        int primaryIndex = monitors.Count + 2;
+        int extendIndex = monitors.Count + profiles.Count;
+        int secondIndex = extendIndex + 1;
+        int primaryIndex = extendIndex + 2;
 
         bool extendSelected = _isSwitcherMode ? (_highlightedIndex == extendIndex) : isExtend;
         bool secondSelected = _isSwitcherMode ? (_highlightedIndex == secondIndex) : isOnlySecond;
@@ -354,7 +635,7 @@ public sealed partial class TrayFlyoutWindow : Window
                 _onPrimaryOnly();
             }));
 
-        // Win+O 模式下如果选中的是超出 5 行的显示器，自动滚动到可视范围内
+        // Win+O 模式下如果选中的是超出可视行的显示器或配置，自动滚动到可视范围内
         if (_isSwitcherMode && _highlightedIndex >= 0 && _highlightedIndex < MonitorsSection.Children.Count)
         {
             var child = MonitorsSection.Children[_highlightedIndex];
@@ -363,6 +644,48 @@ public sealed partial class TrayFlyoutWindow : Window
                 fe.StartBringIntoView();
             }
         }
+        else if (_isSwitcherMode && _highlightedIndex >= profileStartIndex && _highlightedIndex < extendIndex)
+        {
+            int pIdx = _highlightedIndex - profileStartIndex;
+            if (pIdx >= 0 && pIdx < ProfilesSection.Children.Count)
+            {
+                var child = ProfilesSection.Children[pIdx];
+                if (child is FrameworkElement fe)
+                {
+                    fe.StartBringIntoView();
+                }
+            }
+        }
+    }
+
+    private static bool IsProfileCurrentlyActive(
+        DisplayProfile profile,
+        List<DisplayMonitor> activeMonitors,
+        HashSet<string> activeKeySet)
+    {
+        if (profile.Entries.Count == 0 || profile.Entries.Count != activeMonitors.Count)
+            return false;
+
+        if (!profile.Entries.All(e => activeKeySet.Contains(e.Key)))
+            return false;
+
+        var primaryMon = activeMonitors.FirstOrDefault(m => m.IsPrimary);
+        var profilePrimary = profile.Entries.FirstOrDefault(e => e.IsPrimary);
+        if (primaryMon != null && profilePrimary != null &&
+            !string.Equals(primaryMon.Key, profilePrimary.Key, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        const int posTolerance = 4;
+        foreach (var entry in profile.Entries)
+        {
+            var mon = activeMonitors.FirstOrDefault(m => string.Equals(m.Key, entry.Key, StringComparison.OrdinalIgnoreCase));
+            if (mon == null)
+                return false;
+            if (Math.Abs(mon.X - entry.X) > posTolerance || Math.Abs(mon.Y - entry.Y) > posTolerance)
+                return false;
+        }
+
+        return true;
     }
 
     private static FrameworkElement CreateProjectionPairIcon(
@@ -449,31 +772,31 @@ public sealed partial class TrayFlyoutWindow : Window
         var primaryText = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
         var secondaryText = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
 
-        // 明确区分未选中 / 选中 / 悬浮 / 按下 四种状态，避免系统 Button 模板覆盖选中样式
+        // 使用不透明 Fluent 色值（避免 WinUI 3 半透明图形叠加 DesktopAcrylicBackdrop 时在部分 GPU/DPI 下产生对角线双倍透明接缝）
         var transparentBrush = new SolidColorBrush(Colors.Transparent);
         var hoverBorderBrush = new SolidColorBrush(isDark
-            ? Color.FromArgb(40, 255, 255, 255)
-            : Color.FromArgb(24, 0, 0, 0));
+            ? Color.FromArgb(255, 74, 78, 85)
+            : Color.FromArgb(255, 208, 212, 218));
 
         var unselectedHoverBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(28, 255, 255, 255)
-            : Color.FromArgb(18, 0, 0, 0));
+            ? Color.FromArgb(255, 56, 59, 64)
+            : Color.FromArgb(255, 232, 235, 239));
         var unselectedPressedBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(44, 255, 255, 255)
-            : Color.FromArgb(28, 0, 0, 0));
+            ? Color.FromArgb(255, 66, 70, 76)
+            : Color.FromArgb(255, 220, 224, 230));
 
         var selectedNormalBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(48, 0, 120, 212)
-            : Color.FromArgb(26, 0, 120, 212));
+            ? Color.FromArgb(255, 30, 58, 82)
+            : Color.FromArgb(255, 216, 235, 250));
         var selectedHoverBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(68, 0, 120, 212)
-            : Color.FromArgb(40, 0, 120, 212));
+            ? Color.FromArgb(255, 36, 69, 98)
+            : Color.FromArgb(255, 203, 228, 248));
         var selectedPressedBg = new SolidColorBrush(isDark
-            ? Color.FromArgb(84, 0, 120, 212)
-            : Color.FromArgb(54, 0, 120, 212));
+            ? Color.FromArgb(255, 43, 81, 114)
+            : Color.FromArgb(255, 188, 218, 244));
         var selectedBorder = new SolidColorBrush(isDark
-            ? Color.FromArgb(120, 96, 205, 255)
-            : Color.FromArgb(95, 0, 120, 212));
+            ? Color.FromArgb(255, 76, 155, 216)
+            : Color.FromArgb(255, 107, 174, 229));
 
         var rowGrid = new Grid { ColumnSpacing = 12, IsHitTestVisible = false };
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
@@ -526,61 +849,73 @@ public sealed partial class TrayFlyoutWindow : Window
         Grid.SetColumn(checkIcon, 2);
         rowGrid.Children.Add(checkIcon);
 
-        // 外层容器带 Win11 左侧蓝色竖条选中指示器（始终占位，仅切换 Opacity）
-        var innerContainer = new Grid { IsHitTestVisible = false };
-        innerContainer.Children.Add(rowGrid);
-
-        innerContainer.Children.Add(new Border
+        // 使用原生 D2D Rectangle 渲染圆角背景与描边（避免 WinUI 3 Border 在半透明背景+圆角+DPI 缩放下出现斜线伪影）
+        var itemBackdrop = new Microsoft.UI.Xaml.Shapes.Rectangle
         {
-            Width = 3.5,
+            Fill = isSelected ? selectedNormalBg : transparentBrush,
+            Stroke = isSelected ? selectedBorder : transparentBrush,
+            StrokeThickness = 1,
+            RadiusX = 7,
+            RadiusY = 7,
+            UseLayoutRounding = true,
+            IsHitTestVisible = false
+        };
+
+        // 左侧蓝色竖条选中指示器（使用 Rectangle，避免负边距与 Border 圆角裁剪伪影；始终占位仅切 Opacity 防抖动）
+        var indicator = new Microsoft.UI.Xaml.Shapes.Rectangle
+        {
+            Width = 3,
             Height = subtitle != null ? 24 : 20,
-            CornerRadius = new CornerRadius(2),
-            Background = accentBrush,
+            RadiusX = 1.5,
+            RadiusY = 1.5,
+            Fill = accentBrush,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(-8, 0, 0, 0),
-            Opacity = isSelected ? 1.0 : 0.0
-        });
+            Margin = new Thickness(3, 0, 0, 0),
+            Opacity = isSelected ? 1.0 : 0.0,
+            IsHitTestVisible = false
+        };
 
-        var border = new Border
+        rowGrid.Margin = new Thickness(10, 0, 10, 0);
+
+        var container = new Grid
         {
             Height = subtitle != null ? 56 : 42,
-            Background = isSelected ? selectedNormalBg : transparentBrush,
-            BorderBrush = isSelected ? selectedBorder : transparentBrush,
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(10, 0, 10, 0),
-            Opacity = isEnabled ? 1.0 : 0.45,
-            Child = innerContainer
+            Background = transparentBrush,
+            UseLayoutRounding = true,
+            Opacity = isEnabled ? 1.0 : 0.45
         };
+        container.Children.Add(itemBackdrop);
+        container.Children.Add(rowGrid);
+        container.Children.Add(indicator);
 
         if (isEnabled)
         {
             bool isHovered = false;
-            border.PointerEntered += (_, _) =>
+            container.PointerEntered += (_, _) =>
             {
                 isHovered = true;
-                border.Background = isSelected ? selectedHoverBg : unselectedHoverBg;
-                border.BorderBrush = isSelected ? selectedBorder : hoverBorderBrush;
+                itemBackdrop.Fill = isSelected ? selectedHoverBg : unselectedHoverBg;
+                itemBackdrop.Stroke = isSelected ? selectedBorder : hoverBorderBrush;
             };
-            border.PointerExited += (_, _) =>
+            container.PointerExited += (_, _) =>
             {
                 isHovered = false;
-                border.Background = isSelected ? selectedNormalBg : transparentBrush;
-                border.BorderBrush = isSelected ? selectedBorder : transparentBrush;
+                itemBackdrop.Fill = isSelected ? selectedNormalBg : transparentBrush;
+                itemBackdrop.Stroke = isSelected ? selectedBorder : transparentBrush;
             };
-            border.PointerPressed += (_, e) =>
+            container.PointerPressed += (_, e) =>
             {
-                border.Background = isSelected ? selectedPressedBg : unselectedPressedBg;
-                border.BorderBrush = isSelected ? selectedBorder : hoverBorderBrush;
+                itemBackdrop.Fill = isSelected ? selectedPressedBg : unselectedPressedBg;
+                itemBackdrop.Stroke = isSelected ? selectedBorder : hoverBorderBrush;
                 e.Handled = true;
             };
-            border.PointerReleased += (_, e) =>
+            container.PointerReleased += (_, e) =>
             {
-                border.Background = isSelected
+                itemBackdrop.Fill = isSelected
                     ? (isHovered ? selectedHoverBg : selectedNormalBg)
                     : (isHovered ? unselectedHoverBg : transparentBrush);
-                border.BorderBrush = isSelected
+                itemBackdrop.Stroke = isSelected
                     ? selectedBorder
                     : (isHovered ? hoverBorderBrush : transparentBrush);
                 e.Handled = true;
@@ -588,7 +923,7 @@ public sealed partial class TrayFlyoutWindow : Window
             };
         }
 
-        return border;
+        return container;
     }
 
     private void FooterBtn_PointerEntered(object sender, PointerRoutedEventArgs e)
@@ -598,11 +933,11 @@ public sealed partial class TrayFlyoutWindow : Window
 
         bool isDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
         b.Background = new SolidColorBrush(isDark
-            ? Color.FromArgb(28, 255, 255, 255)
-            : Color.FromArgb(18, 0, 0, 0));
+            ? Color.FromArgb(255, 56, 59, 64)
+            : Color.FromArgb(255, 232, 235, 239));
         b.BorderBrush = new SolidColorBrush(isDark
-            ? Color.FromArgb(36, 255, 255, 255)
-            : Color.FromArgb(22, 0, 0, 0));
+            ? Color.FromArgb(255, 74, 78, 85)
+            : Color.FromArgb(255, 208, 212, 218));
     }
 
     private void FooterBtn_PointerExited(object sender, PointerRoutedEventArgs e)
@@ -621,8 +956,8 @@ public sealed partial class TrayFlyoutWindow : Window
 
         bool isDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
         b.Background = new SolidColorBrush(isDark
-            ? Color.FromArgb(46, 255, 255, 255)
-            : Color.FromArgb(30, 0, 0, 0));
+            ? Color.FromArgb(255, 66, 70, 76)
+            : Color.FromArgb(255, 220, 224, 230));
         e.Handled = true;
     }
 
@@ -632,6 +967,14 @@ public sealed partial class TrayFlyoutWindow : Window
         e.Handled = true;
         HideFlyout();
         _onShowMainWindow();
+    }
+
+    private void ScreenOffBtn_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        FooterBtn_PointerExited(sender, e);
+        e.Handled = true;
+        HideFlyout();
+        _onScreenOff();
     }
 
     private void ExitBtn_PointerReleased(object sender, PointerRoutedEventArgs e)
@@ -683,6 +1026,13 @@ public sealed partial class TrayFlyoutWindow : Window
         public RECT rcWork;
         public uint dwFlags;
     }
+
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOACTIVATE = 0x0010;
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

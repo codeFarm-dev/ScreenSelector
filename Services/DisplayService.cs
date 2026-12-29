@@ -171,6 +171,10 @@ public sealed class DisplayService
                 Key = key,
                 FriendlyName = friendly,
                 ConnectionType = GetTechnologyName(effectivePath.targetInfo.outputTechnology),
+                OutputTechnology = effectivePath.targetInfo.outputTechnology,
+                IsInternal = IsInternalTechnology(effectivePath.targetInfo.outputTechnology) ||
+                             IsInternalTechnology(targetName.outputTechnology),
+                WasSavedLayoutPrimary = saved is { HasLayoutPosition: true, LayoutX: 0, LayoutY: 0 },
                 GdiDeviceName = gdiName,
                 AdapterLowPart = effectivePath.targetInfo.adapterId.LowPart,
                 AdapterHighPart = effectivePath.targetInfo.adapterId.HighPart,
@@ -207,7 +211,155 @@ public sealed class DisplayService
             monitors[i].DisplayNumber = i + 1;
         }
 
+        // 若当前恰好仅启用了 1 台非主屏外接显示器，同步记住为「仅第二屏幕」的上次选择
+        SaveSecondOnlySelectionIfSingleExternal(monitors);
+
         return monitors;
+    }
+
+    /// <summary>
+    /// 解析设备的基准「主屏幕」（用于「仅主屏幕」切换与菜单状态判定，不随单屏临时归零而漂移）：
+    /// 1. 若存在硬件内置屏（笔记本内屏：INTERNAL / eDP / LVDS / UDI 嵌入式），内置屏恒为绝对主屏幕；
+    /// 2. 台式机（无内置屏）当前处于多屏模式时，取当前活跃主显示器；
+    /// 3. 台式机处于单屏模式时，优先取上次扩展模式记忆中的主显示器，再回退到保存的多屏布局原点 (0, 0)，最后回退到 1 号显示器。
+    /// </summary>
+    public static DisplayMonitor? ResolvePrimaryMonitor(IReadOnlyList<DisplayMonitor> monitors)
+    {
+        if (monitors.Count == 0)
+            return null;
+
+        // 1. 笔记本等带硬件内置屏设备：内置屏为绝对主屏幕
+        var internalMon = monitors.FirstOrDefault(m => m.IsInternal);
+        if (internalMon != null)
+            return internalMon;
+
+        // 2. 无内置屏（台式机）：多屏状态下当前活跃主显示器即为真实主屏
+        if (monitors.Count(m => m.IsEnabled) >= 2)
+        {
+            var activePrimary = monitors.FirstOrDefault(m => m.IsEnabled && m.IsPrimary);
+            if (activePrimary != null)
+                return activePrimary;
+        }
+
+        // 3. 无内置屏且当前处于单屏模式：优先取上次扩展记忆中的主显示器
+        var savedPrimaryEntry = DisplayProfilesService.LoadLastExtend()?.Entries.FirstOrDefault(e => e.IsPrimary);
+        if (savedPrimaryEntry != null)
+        {
+            var matched = monitors.FirstOrDefault(m =>
+                string.Equals(m.Key, savedPrimaryEntry.Key, StringComparison.OrdinalIgnoreCase));
+            if (matched != null)
+                return matched;
+        }
+
+        // 4. 再回退到上次多屏布局中位于 (0, 0) 的主屏记录
+        var layoutPrimary = monitors.FirstOrDefault(m => m.WasSavedLayoutPrimary);
+        if (layoutPrimary != null)
+            return layoutPrimary;
+
+        // 5. 最终回退到 1 号显示器或首台显示器
+        return monitors.FirstOrDefault(m => m.DisplayNumber == 1) ?? monitors[0];
+    }
+
+    /// <summary>
+    /// 解析与基准「主屏幕」绝对互斥的「第二屏幕」：
+    /// 1. 先排除基准主屏幕；
+    /// 2. 优先使用上次记住的「仅第二屏幕」外接显示器（若当前仍已连接且不是基准主屏）；
+    /// 3. 无记忆或原屏幕未连接时，优先取编号为 2 的屏幕，否则取排除主屏后的第一台屏幕。
+    /// </summary>
+    public static DisplayMonitor? ResolveSecondMonitor(
+        IReadOnlyList<DisplayMonitor> monitors,
+        DisplayMonitor? primaryMonitor = null)
+    {
+        if (monitors.Count < 2)
+            return null;
+
+        primaryMonitor ??= ResolvePrimaryMonitor(monitors);
+        var candidates = monitors
+            .Where(m => primaryMonitor == null ||
+                        !string.Equals(m.Key, primaryMonitor.Key, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (candidates.Count == 0)
+            return null;
+
+        var savedSecond = DisplayProfilesService.LoadLastSecondOnly();
+        if (savedSecond != null && !string.IsNullOrWhiteSpace(savedSecond.Key))
+        {
+            var matched = candidates.FirstOrDefault(m =>
+                string.Equals(m.Key, savedSecond.Key, StringComparison.OrdinalIgnoreCase));
+            if (matched != null)
+                return matched;
+        }
+
+        return candidates.FirstOrDefault(m => m.DisplayNumber == 2) ?? candidates[0];
+    }
+
+    /// <summary>
+    /// 若当前仅启用了 1 台非基准主屏幕的外接显示器，则记住该屏幕为上次「仅第二屏幕」选择。
+    /// </summary>
+    public static void SaveSecondOnlySelectionIfSingleExternal(IReadOnlyList<DisplayMonitor> monitors)
+    {
+        var enabled = monitors.Where(m => m.IsEnabled).ToList();
+        if (enabled.Count != 1)
+            return;
+
+        var primary = ResolvePrimaryMonitor(monitors);
+        var active = enabled[0];
+        if (primary != null && string.Equals(active.Key, primary.Key, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        DisplayProfilesService.SaveLastSecondOnly(active.Key, active.FriendlyName);
+    }
+
+    /// <summary>
+    /// 仅恢复某台显示器上次保存的相对坐标，不改动分辨率、刷新率与缩放。
+    /// </summary>
+    public bool TryRestoreSavedPosition(DisplayMonitor mon)
+    {
+        var saved = _prefs.Get(mon.Key);
+        if (saved == null || !saved.HasLayoutPosition)
+            return false;
+
+        mon.X = saved.LayoutX;
+        mon.Y = saved.LayoutY;
+        return true;
+    }
+
+    /// <summary>
+    /// 构造用于扩展记忆或自定义配置的归一化条目列表（仅包含屏幕选择、主屏标志与相对位置）。
+    /// </summary>
+    public static List<DisplayProfileEntry> BuildNormalizedEntries(IReadOnlyList<DisplayMonitor> monitors)
+    {
+        var enabled = monitors.Where(m => m.IsEnabled).ToList();
+        if (enabled.Count == 0)
+            return [];
+
+        var primary = enabled.FirstOrDefault(m => m.IsPrimary) ?? enabled[0];
+        int offsetX = primary.X;
+        int offsetY = primary.Y;
+
+        return enabled
+            .Select(m => new DisplayProfileEntry
+            {
+                Key = m.Key,
+                FriendlyName = m.FriendlyName,
+                X = m.X - offsetX,
+                Y = m.Y - offsetY,
+                IsPrimary = m.Key == primary.Key
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// 若当前启用了至少 2 台显示器，则记住该组合为上次扩展模式选择。
+    /// </summary>
+    public static void SaveExtendSelectionIfMulti(IReadOnlyList<DisplayMonitor> monitors)
+    {
+        var entries = BuildNormalizedEntries(monitors);
+        if (entries.Count >= 2)
+        {
+            DisplayProfilesService.SaveLastExtend(entries);
+        }
     }
 
     /// <summary>
@@ -341,7 +493,9 @@ public sealed class DisplayService
         }
     }
 
-    public (bool Success, string Message) ApplyConfiguration(IReadOnlyList<DisplayMonitor> monitors)
+    public (bool Success, string Message) ApplyConfiguration(
+        IReadOnlyList<DisplayMonitor> monitors,
+        bool saveModeMemory = true)
     {
         var enabled = monitors.Where(m => m.IsEnabled).ToList();
         if (enabled.Count == 0)
@@ -360,7 +514,7 @@ public sealed class DisplayService
         int offsetX = primary.X;
         int offsetY = primary.Y;
 
-        // 保存本次多屏布局坐标（单屏切换时不覆盖之前的多屏相对位置！）
+        // 保存本次多屏布局坐标（单屏切换时不覆盖之前的多屏相对位置，且不改动已记录的分辨率！）
         if (enabled.Count >= 2)
         {
             foreach (var mon in enabled)
@@ -370,11 +524,6 @@ public sealed class DisplayService
                 pref.HasLayoutPosition = true;
                 pref.LayoutX = mon.X - offsetX;
                 pref.LayoutY = mon.Y - offsetY;
-                if (mon.Width > 0 && mon.Height > 0)
-                {
-                    pref.Width = mon.Width;
-                    pref.Height = mon.Height;
-                }
             }
             _prefs.Save();
         }
@@ -399,6 +548,18 @@ public sealed class DisplayService
         if (status != ERROR_SUCCESS)
         {
             return (false, $"应用显示设置失败（Windows 错误码：{status}）。");
+        }
+
+        if (saveModeMemory)
+        {
+            if (enabled.Count >= 2)
+            {
+                SaveExtendSelectionIfMulti(enabled);
+            }
+            else if (enabled.Count == 1)
+            {
+                SaveSecondOnlySelectionIfSingleExternal(monitors);
+            }
         }
 
         return (true, "显示设置已应用。");
@@ -443,12 +604,8 @@ public sealed class DisplayService
                 var sm = activeModes[path.sourceInfo.modeInfoIdx];
                 if (sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
                 {
+                    // 已激活的显示器仅更新位置，绝不改动分辨率/刷新率/缩放
                     sm.sourceMode.position = new POINTL { x = newX, y = newY };
-                    if (mon.Width > 0 && mon.Height > 0)
-                    {
-                        sm.sourceMode.width = (uint)mon.Width;
-                        sm.sourceMode.height = (uint)mon.Height;
-                    }
                     newSourceIdx = (uint)selectedModes.Count;
                     selectedModes.Add(sm);
                 }
@@ -520,8 +677,9 @@ public sealed class DisplayService
             var saved = _prefs.Get(mon.Key);
             int newX = mon.X - offsetX;
             int newY = mon.Y - offsetY;
-            uint w = (uint)(mon.Width > 0 ? mon.Width : (saved is { Width: > 0 } ? saved.Width : mon.PreferredWidth));
-            uint h = (uint)(mon.Height > 0 ? mon.Height : (saved is { Height: > 0 } ? saved.Height : mon.PreferredHeight));
+            // 重新启用已断开屏幕时，优先使用该屏幕上次实际活跃时的分辨率（不改动分辨率/刷新率/缩放）
+            uint w = (uint)(saved is { Width: > 0 } ? saved.Width : (mon.Width > 0 ? mon.Width : mon.PreferredWidth));
+            uint h = (uint)(saved is { Height: > 0 } ? saved.Height : (mon.Height > 0 ? mon.Height : mon.PreferredHeight));
 
             uint newSourceIdx = (uint)selectedModes.Count;
             selectedModes.Add(CreateSourceMode(chosen.sourceInfo.adapterId, chosen.sourceInfo.id, w, h, newX, newY));

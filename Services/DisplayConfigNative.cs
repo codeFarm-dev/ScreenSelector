@@ -28,6 +28,17 @@ internal static class DisplayConfigNative
 
     public const uint DISPLAYCONFIG_PIXELFORMAT_32BPP = 4;
 
+    public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS = 6;
+    public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED = 11;
+    public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED = 13;
+    public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL = 0x80000000;
+
+    public static bool IsInternalTechnology(uint tech) => tech is
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL or
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED or
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS or
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+
     [StructLayout(LayoutKind.Sequential)]
     public struct LUID : IEquatable<LUID>
     {

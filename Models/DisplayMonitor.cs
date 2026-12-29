@@ -23,6 +23,9 @@ public sealed class DisplayMonitor : INotifyPropertyChanged
 
     public required string FriendlyName { get; init; }
     public required string ConnectionType { get; init; }
+    public uint OutputTechnology { get; init; }
+    public bool IsInternal { get; init; }
+    public bool WasSavedLayoutPrimary { get; init; }
     public string GdiDeviceName { get; set; } = string.Empty;
 
     public uint AdapterLowPart { get; init; }
@@ -210,6 +213,9 @@ public sealed class DisplayMonitor : INotifyPropertyChanged
             Key = Key,
             FriendlyName = FriendlyName,
             ConnectionType = ConnectionType,
+            OutputTechnology = OutputTechnology,
+            IsInternal = IsInternal,
+            WasSavedLayoutPrimary = WasSavedLayoutPrimary,
             GdiDeviceName = GdiDeviceName,
             AdapterLowPart = AdapterLowPart,
             AdapterHighPart = AdapterHighPart,

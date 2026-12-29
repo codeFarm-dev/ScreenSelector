@@ -26,6 +26,7 @@
 - `Services/WinOHotkeyService.cs`：全局 `WH_KEYBOARD_LL` 低级键盘钩子，拦截 `Win + O`（抑制系统保留行为并防止松开 `Win` 弹出开始菜单），支持按住 `Win` 连按 `O` 循环切换、`松开 Win` 自动提交、`Esc` 取消。
 - `Services/WindowStateService.cs`：将主窗口上次的位置与大小持久化至 `%LOCALAPPDATA%\ScreenSelector\window_state.json`。
 - `Services/HotkeySettingsService.cs`：持久化保存快捷菜单触发字母键（`Win + O / Y / J / B`，默认 `O`）至 `%LOCALAPPDATA%\ScreenSelector\hotkey_settings.json`。
+- `Services/DisplayProfilesService.cs`：持久化保存扩展模式记忆（上次扩展模式启用的屏幕组合、主屏与相对位置）及用户自定义多屏配置至 `%LOCALAPPDATA%\ScreenSelector\display_profiles.json`（不保存分辨率、刷新率与缩放）。
 - `MainWindow.xaml` / `MainWindow.xaml.cs`：Mica 材质主窗口，包含：
   - 交互式多屏排列画布（按真实分辨率比例缩放、拖拽排序、边缘自动吸附、点击选中）；
   - 屏幕启用/断开开关列表（禁止关闭最后一块启用屏幕、一键设为主屏）；
@@ -62,6 +63,8 @@
   - 工具路径：`D:\workspace\env\InnoSetup\ISCC.exe`（6.4.3）
   - 脚本路径：`d:\workspace\dev\ScreenSelector\installer\ScreenSelector.iss`
   - 命令：`& 'D:\workspace\env\InnoSetup\ISCC.exe' 'd:\workspace\dev\ScreenSelector\installer\ScreenSelector.iss'`
+  - **发布上传约定**：每次打包完成后，默认将生成的 `ScreenSelector-Setup-V*.exe` 上传复制至 `\\Mark5\程序安装\tools`。
+- **默认安装包上传目录**：每次打包生成安装包（`ScreenSelector-Setup-V*.exe`）后，默认自动上传一份至共享目录 `\\Mark5\程序安装\tools`。
 
 ## 5. 变更记录
 - **2026-12-19**：初始化项目，确认 `D:\workspace\env\dotnet`（.NET SDK 8.0.428）和 `D:\workspace\env\nuget\packages` 环境；采用 WinUI 3 + .NET 8 + CCD 原生 API 方案搭建项目骨架。
@@ -106,3 +109,17 @@
 - **2026-12-19**：新增全局单实例限制（`App.xaml.cs` 中使用命名互斥体 `Local\ScreenSelector_SingleInstance_Mutex`，重复启动时直接静默退出避免多托盘/多钩子冲突）；版本号升级至 **`V1.2.0`**（同步更新 `ScreenSelector.csproj`、关于弹窗、`installer\ScreenSelector.iss`、`README.md`），打包发布 `ScreenSelector-win-x64-V1.2.0.zip` 与中文安装包 `publish\ScreenSelector-Setup-V1.2.0.exe`。
 - **2026-12-19**：修复主界面已连接显示器列表切换选中项时其他卡片上下偏移 1px 的问题（`MainWindow.xaml.cs`）：统一固定所有卡片 `BorderThickness="1.5"`，选中切换仅更改 `BorderBrush`，并重新打包 `V1.2.0`。
 - **2026-12-19**：移除主界面操作栏左侧「已选：xxx」提示文字（保留按钮右对齐占位），并重新打包更新 `V1.2.0`。
+- **2026-12-20**：重新在 `D:\workspace\env\InnoSetup` 安装 Inno Setup 6.4.3（来源 NuGet `Tools.InnoSetup 6.4.3`）及 `is-6_4_3` `ChineseSimplified.isl` 语言包；执行 `V1.2.2` Release 独立发布（`publish\ScreenSelector-win-x64\`，`159.47 MB`）并使用 `ISCC.exe` 重新编译生成中文安装包 `publish\ScreenSelector-Setup-V1.2.2.exe`（`42.65 MB`）。
+- **2026-12-20**：新增 `Services/DisplayProfilesService.cs`，实现：① **扩展模式记忆**（由扩展模式切到其他模式或成功应用多屏时自动记住启用的屏幕、主屏与相对位置，切回扩展时仅恢复所记屏幕，避免强制启用全部已连接屏幕导致报错）；② **自定义配置保存**（主界面新增「保存配置」按钮与「已保存的配置」列表，支持自定义名称保存当前屏幕选择、主屏与相对位置，并可载入或删除；配置同步展示在系统托盘菜单与 `Win+O` 快捷切换菜单中，支持循环选中与一键应用）；③ **保护显示参数**：`DisplayService` 中已激活显示器应用时仅更新坐标，不再覆写分辨率、刷新率与缩放；重新启用已断开显示器时优先使用系统实时采集的偏好参数，配置与扩展记忆均不记录/修改分辨率、刷新率与缩放。Debug 编译通过（0 警告 0 错误）。
+- **2026-12-20**：版本号升级至 **`V1.3.0`**（同步更新 `ScreenSelector.csproj`、关于弹窗、`installer\ScreenSelector.iss`、`README.md`），执行 Release 独立发布并使用 Inno Setup 6.4.3 编译生成中文安装包 `publish\ScreenSelector-Setup-V1.3.0.exe`（`42.67 MB`）。
+- **2026-12-20**：调整托盘菜单与 `Win+O` 快捷切换菜单布局顺序，将「已保存的配置」移动至单屏列表与「扩展 / 仅第二屏幕 / 仅主屏幕」之间，并同步调整 `MainWindow` 中的快捷键循环索引；修复菜单项选中时出现斜线伪影的渲染问题（分离 `Border` 填充层与描边层并使用 `BackgroundSizing="OuterBorderEdge"`、移除左侧竖条负边距、启用 `UseLayoutRounding="True"`）。重新发布并编译生成 `publish\ScreenSelector-Setup-V1.3.2.exe`（`42.66 MB`）。
+- **2026-12-20**：确认菜单顺序为单屏列表 → 已保存的配置 → 扩展/仅第二屏/仅主屏；将「已保存的配置」最大可见行数由 `4` 调整为 `5`（与单屏列表一致，超过 `5` 个显示滚动条）；将选中项背景/描边与左侧指示竖条由圆角 `Border` 改用原生 D2D `Rectangle`（`RadiusX/RadiusY` + `UseLayoutRounding`）以彻底消除斜线伪影；版本号升级至 **`V1.3.3`**，重新发布并编译生成 `publish\ScreenSelector-Setup-V1.3.3.exe`（`42.67 MB`）。
+- **2026-12-20**：根据实机截图进一步确认斜线伪影为跨多行的共线双倍透明接缝（仅在半透明填充上显现，随填充色变蓝/变灰）；将 `TrayFlyoutWindow` 菜单项与底部按钮的选中/悬浮/按下背景和边框改为视觉一致的不透明（`Alpha=255`）Fluent 色值（菜单底板保留 `DesktopAcrylicBackdrop` 亚克力透视）；版本号升级至 **`V1.3.4`**，重新发布并编译生成 `publish\ScreenSelector-Setup-V1.3.4.exe`（`42.66 MB`）。
+- **2026-12-20**：新增约定——每次打包完成后默认将安装包上传至 `\\Mark5\程序安装\tools`，并已将 `ScreenSelector-Setup-V1.3.4.exe` 复制至该共享目录。
+- **2026-12-29**：执行 `git fetch origin` 确认 `origin/main` 与本地 `HEAD`（`09275ca`）一致无新提交（保留本地未提交的 `V1.3.4` 变更）；执行 `dotnet restore` + Release 独立发布并重新编译生成 `publish\ScreenSelector-Setup-V1.3.4.exe`（`42.66 MB`），已上传至 `\\Mark5\程序安装\tools\ScreenSelector-Setup-V1.3.4.exe`。
+- **2026-12-29**：在托盘菜单底部操作栏新增「息屏」按钮（布局：`显示主界面` | `息屏` | `退出`，图标 `\uE708`，带悬停提示），点击隐藏菜单后延迟 `250ms` 通过 `PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)` 触发物理息屏，晃动鼠标或按键盘即自动唤醒；同步将底部按钮按下态改为不透明 Fluent 色值。版本号升级至 **`V1.3.5`**，编译生成 `publish\ScreenSelector-Setup-V1.3.5.exe`（`42.67 MB`）并已上传至 `\\Mark5\程序安装\tools\ScreenSelector-Setup-V1.3.5.exe`。
+- **2026-12-20**：修复多屏/三屏笔记本环境下「仅第二屏幕」和「仅主屏幕」可能同时被选中，以及单外接屏状态下点击「仅主屏幕」无法切回笔记本内屏的问题：
+  1. 在 `DisplayConfigNative.cs` / `DisplayMonitor.cs` / `DisplayService.cs` 新增硬件内置屏识别（`INTERNAL` / `eDP` / `LVDS` / `UDI 嵌入式`），统一提供 `DisplayService.ResolvePrimaryMonitor` 与 `ResolveSecondMonitor`：笔记本设备始终以内置屏为绝对主屏幕；台式机（无内置屏）按当前多屏主屏 → 上次扩展记忆主屏 → 多屏布局原点 `(0,0)` → 1 号屏顺序确定主屏；「第二屏幕」先排除基准主屏再选择，确保与「主屏幕」绝对互斥。
+  2. 同步更新 `TrayFlyoutWindow.xaml.cs` 与 `MainWindow.xaml.cs`（菜单高亮、托盘切换与 `Win+O` 快捷切换器）统一调用上述解析逻辑。
+  3. 版本号升级至 **`V1.3.1`**，编译发布并生成中文安装包 `publish\ScreenSelector-Setup-V1.3.1.exe`（`42.66 MB`），并上传至默认共享目录 `\\Mark5\程序安装\tools\ScreenSelector-Setup-V1.3.1.exe`。
+- **2026-12-20**：新增「仅第二屏幕」模式的上次外接屏选择记忆（`DisplayProfilesService.LastSecondOnly` + `DisplayService.SaveSecondOnlySelectionIfSingleExternal`）：每当单屏显示任意非基准主屏幕的外接显示器时（含托盘/快捷键切换、主界面应用确认、或外部系统切换后同步），自动记住该外接屏；下次点击「仅第二屏幕」优先恢复所记忆的外接屏（若未连接则自动回退到其他外接屏，始终与主屏互斥）；主界面 15 秒回滚确认取消时不会污染记忆。版本号升级至 **`V1.3.2`**，编译打包生成 `publish\ScreenSelector-Setup-V1.3.2.exe`（`42.66 MB`）并上传至 `\\Mark5\程序安装\tools\ScreenSelector-Setup-V1.3.2.exe`。

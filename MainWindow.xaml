@@ -111,7 +111,15 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0" />
+            <Button Grid.Column="0"
+                    x:Name="SaveProfileButton"
+                    HorizontalAlignment="Left"
+                    Click="SaveProfileButton_Click">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon Glyph="&#xE74E;" FontSize="13.5" />
+                    <TextBlock Text="保存配置" />
+                </StackPanel>
+            </Button>
 
             <Button Grid.Column="1"
                     x:Name="OnlySelectedButton"
@@ -140,18 +148,36 @@
                     Click="ApplyButton_Click" />
         </Grid>
 
-        <!-- 显示器开关列表 -->
+        <!-- 显示器开关列表与已保存配置 -->
         <Grid Grid.Row="4" RowSpacing="8">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <TextBlock Text="已连接的显示器"
+            <StackPanel Grid.Row="0"
+                        x:Name="SavedProfilesContainer"
+                        Spacing="6"
+                        Visibility="Collapsed">
+                <TextBlock Text="已保存的配置"
+                           FontSize="14"
+                           FontWeight="SemiBold" />
+                <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="SavedProfilesPanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                Padding="0,0,0,2" />
+                </ScrollViewer>
+            </StackPanel>
+
+            <TextBlock Grid.Row="1"
+                       Text="已连接的显示器"
                        FontSize="14"
                        FontWeight="SemiBold" />
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
                 <StackPanel x:Name="MonitorListPanel" Spacing="8" />
             </ScrollViewer>
         </Grid>
