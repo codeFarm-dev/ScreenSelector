@@ -28,10 +28,14 @@ public sealed partial class TrayFlyoutWindow : Window
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWCP_ROUND = 2;
+    private const uint WM_NCACTIVATE = 0x0086;
+    private static readonly UIntPtr SubclassId = new(0x5353_464C); // "SSFL"
     private const int FlyoutWidth = 316;
 
     private readonly AppWindow _appWindow;
     private readonly IntPtr _hwnd;
+    private readonly SubclassProc _subclassProc;
+    private bool _subclassRemoved;
     private DesktopAcrylicController? _acrylicController;
     private MicaController? _micaFallbackController;
     private SystemBackdropConfiguration? _backdropConfig;
@@ -126,6 +130,8 @@ public sealed partial class TrayFlyoutWindow : Window
         // 挂载原生 Windows 11 亚克力毛玻璃（Thin Acrylic）材质（与 Win11 任务栏/快速设置/Win+P 投影菜单一致的实时半透明效果），
         // 并保持 IsInputActive=true 确保非激活状态（如 Win+O）也始终保持半透明
         OuterBorder.RenderTransform = _contentSlideTransform;
+        _subclassProc = WindowSubclassProc;
+        SetWindowSubclass(_hwnd, _subclassProc, SubclassId, UIntPtr.Zero);
         SetupAcrylicBackdrop();
         RefreshSystemTheme();
 
@@ -138,7 +144,11 @@ public sealed partial class TrayFlyoutWindow : Window
             }
         };
 
-        Closed += (_, _) => DisposeBackdrop();
+        Closed += (_, _) =>
+        {
+            RemoveSubclass();
+            DisposeBackdrop();
+        };
         Activated += TrayFlyoutWindow_Activated;
     }
 
@@ -258,6 +268,32 @@ public sealed partial class TrayFlyoutWindow : Window
     private static Brush GetControlStrokeBrush(bool isDark) => new SolidColorBrush(
         isDark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(15, 0, 0, 0));
 
+    private IntPtr WindowSubclassProc(
+        IntPtr hWnd,
+        uint uMsg,
+        IntPtr wParam,
+        IntPtr lParam,
+        UIntPtr uIdSubclass,
+        UIntPtr dwRefData)
+    {
+        if (uMsg == WM_NCACTIVATE)
+        {
+            // 保持 DWM 非客户区阴影与细边框处于“激活”视觉状态，避免点击外部失焦收起时阴影先突然变淡再开始下滑
+            return DefSubclassProc(hWnd, uMsg, new IntPtr(1), lParam);
+        }
+
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    private void RemoveSubclass()
+    {
+        if (!_subclassRemoved && _hwnd != IntPtr.Zero)
+        {
+            _subclassRemoved = true;
+            RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
+        }
+    }
+
     private void DisposeBackdrop()
     {
         _acrylicController?.Dispose();
@@ -364,6 +400,7 @@ public sealed partial class TrayFlyoutWindow : Window
 
         RefreshSystemTheme();
         BuildMenuItems(monitors, profiles);
+        OuterBorder.UpdateLayout();
 
         double dpiScale = monitorDpi > 0 ? monitorDpi / 96.0 : GetDpiScale();
         var (physicalW, physicalH) = MeasureFlyoutPhysicalSize(monitors, profiles, dpiScale);
@@ -1168,6 +1205,34 @@ public sealed partial class TrayFlyoutWindow : Window
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_NOSENDCHANGING = 0x0400;
+
+    private delegate IntPtr SubclassProc(
+        IntPtr hWnd,
+        uint uMsg,
+        IntPtr wParam,
+        IntPtr lParam,
+        UIntPtr uIdSubclass,
+        UIntPtr dwRefData);
+
+    [DllImport("comctl32.dll")]
+    private static extern bool SetWindowSubclass(
+        IntPtr hWnd,
+        SubclassProc pfnSubclass,
+        UIntPtr uIdSubclass,
+        UIntPtr dwRefData);
+
+    [DllImport("comctl32.dll")]
+    private static extern bool RemoveWindowSubclass(
+        IntPtr hWnd,
+        SubclassProc pfnSubclass,
+        UIntPtr uIdSubclass);
+
+    [DllImport("comctl32.dll")]
+    private static extern IntPtr DefSubclassProc(
+        IntPtr hWnd,
+        uint uMsg,
+        IntPtr wParam,
+        IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);

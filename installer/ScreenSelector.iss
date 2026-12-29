@@ -1,5 +1,5 @@
 #define MyAppName "ScreenSelector"
-#define MyAppVersion "1.3.6"
+#define MyAppVersion "1.3.7"
 #define MyAppPublisher "代码农场"
 #define MyAppExeName "ScreenSelector.exe"
 #define MyPublishDir "..\publish\ScreenSelector-win-x64"

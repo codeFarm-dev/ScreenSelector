@@ -53,7 +53,8 @@ public sealed partial class MainWindow : Window
     private DisplayChangeWatcher? _displayWatcher;
     private WinOHotkeyService? _winOHotkeyService;
     private DispatcherTimer? _displayRefreshDebounceTimer;
-    private readonly List<TrayFlyoutWindow> _switcherOverlays = [];
+    private readonly List<TrayFlyoutWindow> _extraSwitcherFlyouts = [];
+    private readonly List<TrayFlyoutWindow> _activeSwitcherFlyouts = [];
     private List<DisplayMonitor> _switcherMonitors = [];
     private List<DisplayProfile> _switcherProfiles = [];
     private int _switcherIndex;
@@ -182,7 +183,7 @@ public sealed partial class MainWindow : Window
                 {
                     _trayService?.RefreshThemeIcon();
                     _trayFlyoutWindow?.RefreshSystemTheme();
-                    foreach (var overlay in _switcherOverlays)
+                    foreach (var overlay in _extraSwitcherFlyouts)
                     {
                         overlay.RefreshSystemTheme();
                     }
@@ -200,19 +201,28 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    private TrayFlyoutWindow CreateFlyoutWindow() => new(
+        getMonitors: () => _displayService.GetMonitors(),
+        getProfiles: () => DisplayProfilesService.LoadProfiles(),
+        onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
+        onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
+        onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
+        onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
+        onApplyProfile: profile => DispatcherQueue.TryEnqueue(() => ApplyProfileFromTray(profile)),
+        onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
+        onScreenOff: () => DispatcherQueue.TryEnqueue(TurnOffMonitors),
+        onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
+
     private void InitializeTrayIcon()
     {
-        _trayFlyoutWindow = new TrayFlyoutWindow(
-            getMonitors: () => _displayService.GetMonitors(),
-            getProfiles: () => DisplayProfilesService.LoadProfiles(),
-            onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
-            onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
-            onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
-            onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
-            onApplyProfile: profile => DispatcherQueue.TryEnqueue(() => ApplyProfileFromTray(profile)),
-            onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
-            onScreenOff: () => DispatcherQueue.TryEnqueue(TurnOffMonitors),
-            onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
+        _trayFlyoutWindow = CreateFlyoutWindow();
+
+        // 预热多屏扩展模式下的额外 Win+O 浮窗实例，避免首次按 Win+O 现场新建窗口产生黑框闪烁
+        int extraMonitorCount = Math.Max(0, EnumActiveMonitorWorkAreas().Count - 1);
+        for (int i = 0; i < extraMonitorCount; i++)
+        {
+            _extraSwitcherFlyouts.Add(CreateFlyoutWindow());
+        }
 
         string assetsDir = Path.Combine(AppContext.BaseDirectory, "Assets");
         _trayService = new TrayIconService(
@@ -241,8 +251,6 @@ public sealed partial class MainWindow : Window
     {
         if (!_switcherOpen)
         {
-            _trayFlyoutWindow?.HideFlyout();
-
             try
             {
                 _switcherMonitors = _displayService.GetMonitors();
@@ -272,24 +280,30 @@ public sealed partial class MainWindow : Window
                 _switcherIndex = activeIdx >= 0 ? activeIdx : 0;
             }
 
-            // 在所有当前启用的显示器上同时居中弹出菜单
-            CloseSwitcherOverlayWindows();
+            // 直接复用右键菜单窗口（第 1 块屏）与常驻对象池（多屏额外屏幕），与右键菜单完全一致的 Show/Hide 逻辑，消除新建窗口黑框闪烁
+            _activeSwitcherFlyouts.Clear();
             var activeRects = EnumActiveMonitorWorkAreas();
-            foreach (var rect in activeRects)
-            {
-                var overlay = new TrayFlyoutWindow(
-                    getMonitors: () => _switcherMonitors,
-                    getProfiles: () => _switcherProfiles,
-                    onSelectOnlyMonitor: key => DispatcherQueue.TryEnqueue(() => SwitchToOnlyMonitorFromTray(key)),
-                    onExtend: () => DispatcherQueue.TryEnqueue(SwitchToExtendFromTray),
-                    onSecondOnly: () => DispatcherQueue.TryEnqueue(SwitchToSecondOnlyFromTray),
-                    onPrimaryOnly: () => DispatcherQueue.TryEnqueue(SwitchToPrimaryOnlyFromTray),
-                    onApplyProfile: profile => DispatcherQueue.TryEnqueue(() => ApplyProfileFromTray(profile)),
-                    onShowMainWindow: () => DispatcherQueue.TryEnqueue(ShowFromTray),
-                    onScreenOff: () => DispatcherQueue.TryEnqueue(TurnOffMonitors),
-                    onExit: () => DispatcherQueue.TryEnqueue(ExitApplication));
+            _trayFlyoutWindow ??= CreateFlyoutWindow();
 
-                overlay.ShowCenteredOnMonitor(
+            for (int i = 0; i < activeRects.Count; i++)
+            {
+                var rect = activeRects[i];
+                TrayFlyoutWindow flyout;
+                if (i == 0)
+                {
+                    flyout = _trayFlyoutWindow;
+                }
+                else
+                {
+                    int poolIdx = i - 1;
+                    while (_extraSwitcherFlyouts.Count <= poolIdx)
+                    {
+                        _extraSwitcherFlyouts.Add(CreateFlyoutWindow());
+                    }
+                    flyout = _extraSwitcherFlyouts[poolIdx];
+                }
+
+                flyout.ShowCenteredOnMonitor(
                     rect.Left,
                     rect.Top,
                     rect.Right,
@@ -305,7 +319,13 @@ public sealed partial class MainWindow : Window
                         _winOHotkeyService?.EndSessionSilently();
                         HandleWinOCommitRequested();
                     });
-                _switcherOverlays.Add(overlay);
+                _activeSwitcherFlyouts.Add(flyout);
+            }
+
+            // 若之前有更多活跃屏幕对应的池中窗口仍在显示，顺手隐藏
+            for (int extraIdx = Math.Max(0, activeRects.Count - 1); extraIdx < _extraSwitcherFlyouts.Count; extraIdx++)
+            {
+                _extraSwitcherFlyouts[extraIdx].HideFlyout();
             }
 
             _switcherOpen = true;
@@ -326,9 +346,9 @@ public sealed partial class MainWindow : Window
         }
 
         _switcherIndex = next;
-        foreach (var overlay in _switcherOverlays)
+        foreach (var flyout in _activeSwitcherFlyouts)
         {
-            overlay.UpdateHighlightedIndex(_switcherIndex);
+            flyout.UpdateHighlightedIndex(_switcherIndex);
         }
     }
 
@@ -393,23 +413,29 @@ public sealed partial class MainWindow : Window
     private void CloseWinOSwitcher()
     {
         _switcherOpen = false;
-        CloseSwitcherOverlayWindows(animated: true);
-    }
-
-    private void CloseSwitcherOverlayWindows(bool animated = false)
-    {
-        foreach (var overlay in _switcherOverlays)
+        foreach (var flyout in _activeSwitcherFlyouts)
         {
             try
             {
-                if (animated)
-                    overlay.CloseWithAnimation();
-                else
-                    overlay.ForceClose();
+                flyout.HideFlyout();
             }
             catch { }
         }
-        _switcherOverlays.Clear();
+        _activeSwitcherFlyouts.Clear();
+    }
+
+    private void DestroyExtraSwitcherFlyouts()
+    {
+        _activeSwitcherFlyouts.Clear();
+        foreach (var flyout in _extraSwitcherFlyouts)
+        {
+            try
+            {
+                flyout.ForceClose();
+            }
+            catch { }
+        }
+        _extraSwitcherFlyouts.Clear();
     }
 
     private static List<(int Left, int Top, int Right, int Bottom, uint Dpi)> EnumActiveMonitorWorkAreas()
@@ -815,7 +841,7 @@ public sealed partial class MainWindow : Window
         _isExiting = true;
         CloseIdentifyWindows();
         _switcherOpen = false;
-        CloseSwitcherOverlayWindows(animated: false);
+        DestroyExtraSwitcherFlyouts();
         _winOHotkeyService?.Dispose();
         _winOHotkeyService = null;
         _displayRefreshDebounceTimer?.Stop();
@@ -1885,7 +1911,7 @@ public sealed partial class MainWindow : Window
         });
         meta.Children.Add(new TextBlock
         {
-            Text = "版本：V1.3.6   ·   作者：代码农场",
+            Text = "版本：V1.3.7   ·   作者：代码农场",
             FontSize = 12.5,
             Foreground = secondaryBrush
         });
